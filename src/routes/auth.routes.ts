@@ -41,6 +41,8 @@ router.post(
   validate(z.object({
     email: emailSchema,
     password: z.string().min(1).max(128),
+    portal: z.enum(["STUDENT", "DASHBOARD", "ADMIN"]).optional(),
+    accessKey: z.string().max(200).optional(),
   })),
   login
 );
@@ -50,7 +52,7 @@ router.post("/forgot-password", authRateLimit(3, 15 * 60 * 1000), validate(z.obj
 router.post(
   "/reset-password",
   authRateLimit(5, 15 * 60 * 1000),
-  validate(z.object({ token: z.string().min(32).max(128), password: passwordSchema })),
+  validate(z.object({ email: emailSchema, code: z.string().regex(/^\d{6}$/), password: passwordSchema })),
   resetPassword
 );
 router.get("/me", auth, me);

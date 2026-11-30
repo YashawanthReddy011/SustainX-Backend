@@ -1,14 +1,21 @@
 import { Request, Response } from "express";
 import { getCollection, toApiDocument } from "../config/db";
-import { canDeliverAuthEmail, passwordResetLink, sendAuthEmail, verificationLink } from "../services/authEmail.service";
+import { canDeliverAuthEmail, sendAuthEmail, verificationLink } from "../services/authEmail.service";
 import { createPasswordAccount } from "../services/account.service";
 import { hashOneTimeToken, createOneTimeToken } from "../utils/oneTimeToken";
 import { hashPassword, verifyPassword } from "../utils/password";
 import { signToken } from "../utils/jwt";
 import { revokeToken } from "../middleware/auth";
 import { recordAdminAction } from "../services/adminAudit.service";
+import { matchesPortalAccessKey, roleForLoginPortal, type LoginPortal } from "../utils/portalAccess";
+import {
+  createPasswordResetOtp,
+  hashPasswordResetOtp,
+  PASSWORD_RESET_OTP_MAX_ATTEMPTS,
+  PASSWORD_RESET_OTP_TTL_MS,
+} from "../utils/passwordResetOtp";
 
-const GENERIC_RESET_RESPONSE = "If an account exists for that email, password reset instructions will be sent.";
+const GENERIC_RESET_RESPONSE = "If an account exists for that email, a password reset code will be sent.";
 const GENERIC_VERIFY_RESPONSE = "If the account needs verification, a verification link will be sent.";
 
 function emailUnavailable(res: Response) {
@@ -61,12 +68,20 @@ export async function register(req: Request, res: Response) {
 export async function login(req: Request, res: Response) {
   const email = String(req.body.email).trim().toLowerCase();
   const password = String(req.body.password);
+  const portal = req.body.portal as LoginPortal | undefined;
   const users = await getCollection("User");
   const user = await users.findOne({ email });
   const passwordMatches = await verifyPassword(password, typeof user?.passwordHash === "string" ? user.passwordHash : undefined);
 
   if (!user || !passwordMatches) {
     return res.status(401).json({ error: "Invalid email or password." });
+  }
+  const loginPortal: LoginPortal | undefined = portal ?? (user.role === "STUDENT" ? "STUDENT" : user.role === "COMMUNITY" ? "DASHBOARD" : user.role === "ADMIN" ? "ADMIN" : undefined);
+  if (!loginPortal || user.role !== roleForLoginPortal(loginPortal)) {
+    return res.status(403).json({ error: "These credentials do not match the selected portal." });
+  }
+  if (!matchesPortalAccessKey(loginPortal, String(req.body.accessKey ?? ""))) {
+    return res.status(403).json({ error: "The access key is invalid or not configured for this portal." });
   }
   if (user.status === "SUSPENDED") return res.status(403).json({ error: "This account is disabled." });
   // Older accounts may still have been created before email verification was
@@ -136,14 +151,25 @@ export async function forgotPassword(req: Request, res: Response) {
   const user = await users.findOne({ email, status: { $ne: "SUSPENDED" } });
 
   if (user) {
-    const { token, tokenHash } = createOneTimeToken();
+    const code = createPasswordResetOtp();
     await users.updateOne(
       { _id: user._id },
-      { $set: { passwordResetTokenHash: tokenHash, passwordResetTokenExpiresAt: new Date(Date.now() + 60 * 60 * 1000) } }
+      {
+        $set: {
+          passwordResetOtpHash: hashPasswordResetOtp(email, code),
+          passwordResetOtpExpiresAt: new Date(Date.now() + PASSWORD_RESET_OTP_TTL_MS),
+          passwordResetOtpAttempts: 0,
+        },
+        $unset: { passwordResetTokenHash: "", passwordResetTokenExpiresAt: "" },
+      }
     );
-    const link = passwordResetLink(token);
     try {
-      await sendAuthEmail(email, "Reset your SustainX password", `Reset your password using this link. It expires in one hour: ${link}`, link);
+      await sendAuthEmail(
+        email,
+        "Your SustainX password reset code",
+        `Use this one-time code to reset your SustainX password: ${code}\nIt expires in 10 minutes.`,
+        code
+      );
     } catch (error) {
       console.error("Unable to send password reset email.", error);
     }
@@ -153,17 +179,45 @@ export async function forgotPassword(req: Request, res: Response) {
 }
 
 export async function resetPassword(req: Request, res: Response) {
-  const tokenHash = hashOneTimeToken(String(req.body.token));
+  const email = String(req.body.email).trim().toLowerCase();
+  const codeHash = hashPasswordResetOtp(email, String(req.body.code));
   const passwordHash = await hashPassword(String(req.body.password));
-  const result = await (await getCollection("User")).updateOne(
-    { passwordResetTokenHash: tokenHash, passwordResetTokenExpiresAt: { $gt: new Date() }, status: { $ne: "SUSPENDED" } },
+  const users = await getCollection("User");
+  const now = new Date();
+  const result = await users.updateOne(
+    {
+      email,
+      passwordResetOtpHash: codeHash,
+      passwordResetOtpExpiresAt: { $gt: now },
+      passwordResetOtpAttempts: { $lt: PASSWORD_RESET_OTP_MAX_ATTEMPTS },
+      status: { $ne: "SUSPENDED" },
+    },
     {
       $set: { passwordHash, passwordChangedAt: new Date(), emailVerified: true, emailVerifiedAt: new Date() },
       $inc: { tokenVersion: 1 },
-      $unset: { passwordResetTokenHash: "", passwordResetTokenExpiresAt: "" },
+      $unset: {
+        passwordResetOtpHash: "",
+        passwordResetOtpExpiresAt: "",
+        passwordResetOtpAttempts: "",
+        passwordResetTokenHash: "",
+        passwordResetTokenExpiresAt: "",
+      },
     }
   );
-  if (!result.modifiedCount) return res.status(400).json({ error: "This password reset link is invalid or expired." });
+
+  if (!result.modifiedCount) {
+    await users.updateOne(
+      {
+        email,
+        passwordResetOtpHash: { $ne: codeHash },
+        passwordResetOtpExpiresAt: { $gt: now },
+        passwordResetOtpAttempts: { $lt: PASSWORD_RESET_OTP_MAX_ATTEMPTS },
+        status: { $ne: "SUSPENDED" },
+      },
+      { $inc: { passwordResetOtpAttempts: 1 } }
+    );
+    return res.status(400).json({ error: "The code is invalid or expired. Request a new code and try again." });
+  }
   return res.json({ message: "Password reset. You can sign in with your new password." });
 }
 

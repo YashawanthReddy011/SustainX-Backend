@@ -27,7 +27,7 @@ export function canDeliverAuthEmail() {
   return env.nodeEnv !== "production" || hasResendConfig() || hasSmtpConfig();
 }
 
-export async function sendAuthEmail(to: string, subject: string, text: string, link: string) {
+export async function sendAuthEmail(to: string, subject: string, text: string, developmentValue: string) {
   if (hasResendConfig()) {
     const response = await fetch(env.authEmailApiUrl, {
       method: "POST",
@@ -54,7 +54,7 @@ export async function sendAuthEmail(to: string, subject: string, text: string, l
   }
 
   if (env.nodeEnv !== "production") {
-    console.info(`[auth email: development only] ${to}\n${subject}\n${link}`);
+    console.info(`[auth email: development only] ${to}\n${subject}\n${developmentValue}`);
     return;
   }
 }
@@ -77,6 +77,3 @@ export function verificationLink(token: string, next?: string) {
 	return `${clientOrigin}/verify-email${nextQuery}#token=${encodeURIComponent(token)}`;
 }
 
-export function passwordResetLink(token: string) {
-	return `${env.clientUrl}/reset-password#token=${encodeURIComponent(token)}`;
-}

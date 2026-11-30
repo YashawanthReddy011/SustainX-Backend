@@ -110,11 +110,11 @@ export async function publicSummary(_req: Request, res: Response) {
 
 export async function dashboard(req: Request, res: Response) {
   const userId = req.user!.id;
-  const [user, activities, notifications, certificates, projects, joinedChallenges, userReports, environmentalRecords, memberships] = await Promise.all([
+  const [user, activities, notifications, certificates, projects, joinedChallenges, userReports, environmentalRecords] = await Promise.all([
     (await getCollection("User")).findOne({ _id: userId }, { projection: { name: 1, email: 1, role: 1, impactPoints: 1, emailVerified: 1 } }),
     (await getCollection("Activity")).find({ userId }).sort({ createdAt: -1 }).toArray(),
-    (await getCollection("Notification")).find({ userId }).sort({ createdAt: -1 }).limit(8).toArray(),
-    (await getCollection("Certificate")).countDocuments({ userId, status: { $ne: "REVOKED" } }),
+    (await getCollection("Notification")).find({ userId, conversationId: { $exists: false } }).sort({ createdAt: -1 }).limit(8).toArray(),
+    (await getCollection("Certificate")).countDocuments({ userId, status: "ACTIVE" }),
     (async () => {
       const projectIds = await (await getCollection("ProjectMembership")).distinct("projectId", { userId, status: { $in: ["PENDING", "APPROVED"] } });
       return (await getCollection("Project")).find({ $or: [{ ownerId: userId }, { memberIds: userId }, { _id: { $in: projectIds } }] }).sort({ updatedAt: -1, createdAt: -1 }).toArray();
@@ -122,7 +122,6 @@ export async function dashboard(req: Request, res: Response) {
     (await getCollection("Challenge")).find({ joinedUserIds: userId }).sort({ createdAt: -1 }).toArray(),
     (await getCollection("CommunityReport")).find({ createdBy: userId }).sort({ createdAt: -1 }).toArray(),
     (await getCollection("environmentalActivities")).find({ userId }).sort({ verifiedAt: -1 }).toArray(),
-    (await getCollection("ConversationMember")).find({ userId }, { projection: { conversationId: 1 } }).toArray(),
   ]);
   const verified = activities.filter((item) => item.status === "VERIFIED");
   const monthly = new Map<string, number>();
@@ -163,10 +162,6 @@ export async function dashboard(req: Request, res: Response) {
     const key = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
     reportMonthly.set(key, (reportMonthly.get(key) ?? 0) + 1);
   }
-  const discussionConversationIds = memberships.map((item) => String(item.conversationId));
-  const discussionGroups = discussionConversationIds.length
-    ? await (await getCollection("Conversation")).countDocuments({ _id: { $in: discussionConversationIds }, type: { $in: ["GROUP", "COMMUNITY"] } })
-    : 0;
   const [sdgs, leaderboardUsers, usersAbove] = await Promise.all([
     (await getCollection("Sdg")).find().toArray(),
     (await getCollection("User")).find({ status: "ACTIVE", emailVerified: true }, { projection: { name: 1, impactPoints: 1 } }).sort({ impactPoints: -1, createdAt: 1 }).limit(5).toArray(),
@@ -186,7 +181,6 @@ export async function dashboard(req: Request, res: Response) {
       environmentalSubmissions: environmentalRecords.length,
       reportsSubmitted: userReports.length,
       reportsResolved: userReports.filter((report) => normalizeCommunityReportStatus(report.status) === "RESOLVED").length,
-      discussionGroups,
     },
     activities: activities.map(toApiDocument),
     notifications: notifications.map(toApiDocument),
@@ -232,7 +226,7 @@ export async function adminOverview(_req: Request, res: Response) {
   });
   const firstMonth = monthKeys[0].key;
 
-  const [userSummaryRows, activitySummaryRows, projectSummaryRows, reportSummaryRows, certificateCount, sdgs, environmentalSummaryRows, recentAuditLogs, pendingItems] = await Promise.all([
+  const [userSummaryRows, activitySummaryRows, projectSummaryRows, reportSummaryRows, certificateCount, pendingCertificateCount, sdgs, environmentalSummaryRows, recentAuditLogs, pendingItems] = await Promise.all([
     (await getCollection("User")).aggregate<any>([
       { $match: { isDemo: { $ne: true } } },
       { $facet: {
@@ -275,7 +269,8 @@ export async function adminOverview(_req: Request, res: Response) {
       { $match: { isDemo: { $ne: true }, deletedAt: { $exists: false }, isDeleted: { $ne: true } } },
       { $group: { _id: "$status", count: { $sum: 1 } } },
     ]).toArray(),
-    (await getCollection("Certificate")).countDocuments({ status: { $ne: "REVOKED" } }),
+    (await getCollection("Certificate")).countDocuments({ status: "ACTIVE" }),
+    (await getCollection("Certificate")).countDocuments({ status: "PENDING" }),
     (await getCollection("Sdg")).find().sort({ _id: 1 }).toArray(),
     (await getCollection("environmentalActivities")).aggregate<any>([
       { $match: { isDemo: { $ne: true } } },
@@ -328,7 +323,7 @@ export async function adminOverview(_req: Request, res: Response) {
     stats: {
       users: Number(users.users), activeUsers: Number(users.activeUsers), totalActivities: Number(activityTotals.total),
       pendingActivities: Number(activityTotals.pending), verifiedActivities: Number(activityTotals.verified), rejectedActivities: Number(activityTotals.rejected),
-      totalPoints: Number(activityTotals.points), certificates: certificateCount, sdgsCovered, projects: projectTotal,
+      totalPoints: Number(activityTotals.points), certificates: certificateCount, pendingCertificates: pendingCertificateCount, sdgsCovered, projects: projectTotal,
       participants: Number(projectSummary.participants[0]?.count ?? 0),
       reports: submittedReports + underReviewReports + investigatingReports + resolvedReports + rejectedReports, pendingReports: submittedReports,
       reportsUnderReview: underReviewReports + investigatingReports,
@@ -388,7 +383,7 @@ export async function adminUsers(req: Request, res: Response) {
 
 export async function myCertificates(req: Request, res: Response) {
   const collection = await getCollection("Certificate");
-  const filter = { userId: req.user!.id };
+  const filter = { userId: req.user!.id, status: "ACTIVE" };
   const pagination = getApiPagination(req);
   const query = collection.find(filter).sort({ issuedAt: -1 });
   if (pagination.enabled) query.skip(pagination.skip).limit(pagination.limit);
@@ -399,7 +394,7 @@ export async function myCertificates(req: Request, res: Response) {
 
 export async function verifyCertificate(req: Request, res: Response) {
   const certificate = await (await getCollection("Certificate")).findOne({ $or: [{ _id: req.params.id }, { certificateNumber: req.params.id }] });
-  if (!certificate || certificate.status === "REVOKED") return res.status(404).json({ error: "Certificate not found or revoked" });
+  if (!certificate || certificate.status !== "ACTIVE") return res.status(404).json({ error: "Certificate not found or not approved" });
   const user = await (await getCollection("User")).findOne({ _id: certificate.userId }, { projection: { name: 1 } });
   return res.json({ ...toApiDocument(certificate), recipient: user?.name ?? "SustainX member", verified: true });
 }

@@ -25,7 +25,7 @@ Set `DATABASE_URL` in `backend/.env` to your MongoDB connection string first. Th
 
 Authentication is configured in the same file. Set a private `DEMO_ACCOUNT_PASSWORD` with at least 12 characters before seeding. `npm run seed` uses it for the three local demo accounts and upgrades older demo records that do not have password hashes yet. Do not use demo accounts in production.
 
-New public registrations are student accounts and remain locked until their email is verified. In development, verification and reset links are printed in the backend terminal. In production, configure `AUTH_EMAIL_API_KEY` and `AUTH_EMAIL_FROM` for the Resend email API, and set `JWT_SECRET` to a random value of at least 32 characters. The frontend origin for verification and reset links is `CLIENT_URL`.
+New public registrations are student accounts and remain locked until their email is verified. In development, verification links and password reset codes are printed in the backend terminal. In production, configure either `AUTH_EMAIL_API_KEY` and `AUTH_EMAIL_FROM` for Resend or `SMTP_USER` and `SMTP_PASS` for SMTP, and set `JWT_SECRET` to a random value of at least 32 characters. The frontend origin for verification links is `CLIENT_URL`.
 
 Passwords are hashed with bcrypt. Access tokens expire after two hours, logout revokes the current token, password resets revoke all existing sessions, and protected API requests load the user's current role and status from MongoDB. Login and recovery routes have per-process IP rate limits; use a shared rate-limit store if deploying multiple API instances.
 
@@ -65,10 +65,12 @@ Collection routes accept pagination and relevant filters such as `status`, `sdgI
 
 - `GET /api/health`
 - `POST /api/auth/register` with `{ "name": "...", "email": "...", "password": "..." }`
-- `POST /api/auth/login` with `{ "email": "...", "password": "..." }`
+- `POST /api/auth/login` with `{ "email": "...", "password": "...", "portal": "STUDENT|DASHBOARD|ADMIN", "accessKey": "..." }`; access keys are required for Dashboard and Admin portals.
 - `POST /api/auth/verify-email`, `/api/auth/resend-verification`
-- `POST /api/auth/forgot-password`, `/api/auth/reset-password`
+- `POST /api/auth/forgot-password` sends a 6-digit reset code; `POST /api/auth/reset-password` accepts `{ "email": "...", "code": "123456", "password": "..." }`
 - `POST /api/auth/logout` and `GET /api/auth/me` (signed in)
+- Activity verification creates a pending certificate request; administrators review it at `/api/admin/certificates`.
+- `GET /api/site/pages` returns public page visibility; administrators manage it through `GET /api/admin/site-pages` and `PATCH /api/admin/site-pages/:pageId` with `{ "visible": true }`
 - `GET /api/sdgs`
 - `GET /api/sdgs/:id`
 - `PATCH /api/sdgs/:id` (administrator)

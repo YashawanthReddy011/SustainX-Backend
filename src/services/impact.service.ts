@@ -73,7 +73,7 @@ export async function verifyActivity(
           activityId,
           title: `${activity.title} Impact Certificate`,
           issuedAt: now,
-          status: "ACTIVE",
+          status: "PENDING",
           createdAt: now,
         }, { session });
       }
@@ -83,7 +83,7 @@ export async function verifyActivity(
           _id: randomUUID(),
           userId: activity.userId,
           title: "Activity verified",
-          message: `${activity.title} was verified and ${points} impact points were added.`,
+          message: `${activity.title} was verified and ${points} impact points were added. A certificate request is awaiting administrator approval.`,
           read: false,
           createdAt: now,
         },

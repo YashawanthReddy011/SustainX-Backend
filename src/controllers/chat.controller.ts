@@ -1,5 +1,5 @@
 import { Request, Response } from "express";
-import { ChatServiceError, blockChatUser, consumeChatMessageRateLimit, createDirectConversation, createGroupConversation, getConversationMessages, getUnreadChatCount, listBlockedChatUsers, listChatModerationReports, listChatUsers, listConversations, markConversationRead, moderateChatReport, openCommunityConversation, openContextConversation, reportChatMessage, searchConversationMessages, sendConversationMessage, unblockChatUser } from "../services/chat.service";
+import { ChatServiceError, addGroupMembers as addGroupMembersService, blockChatUser, consumeChatMessageRateLimit, createDirectConversation, createGroupConversation, getConversationMessages, getUnreadChatCount, listBlockedChatUsers, listChatModerationReports, listChatUsers, listConversations, markConversationRead, moderateChatReport, openCommunityConversation, openContextConversation, openSdgConversation, removeGroupMember as removeGroupMemberService, reportChatMessage, searchConversationMessages, sendConversationMessage, setConversationMuted, unblockChatUser, updateGroupTitle } from "../services/chat.service";
 import { recordAdminAction } from "../services/adminAudit.service";
 import { getApiPagination, setApiPaginationTotal } from "../middleware/apiV1";
 import { getCollection } from "../config/db";
@@ -23,12 +23,52 @@ export async function startDirectConversation(req: Request, res: Response) {
 }
 
 export async function startGroupConversation(req: Request, res: Response) {
-  try { return res.status(201).json(await createGroupConversation(req.user!.id, req.body.title, req.body.memberEmails)); }
+  try { return res.status(201).json(await createGroupConversation(req.user!.id, req.body.title, req.body.memberIds)); }
+  catch (error) { return handleChatError(res, error); }
+}
+
+export async function renameGroup(req: Request, res: Response) {
+  try {
+    const result = await updateGroupTitle(req.user!.id, routeParam(req.params.id), req.body.title);
+    req.app.get("io")?.to(`conversation:${result.id}`).emit("conversation:updated", { conversationId: result.id });
+    return res.json(result);
+  } catch (error) { return handleChatError(res, error); }
+}
+
+export async function addGroupMembers(req: Request, res: Response) {
+  try {
+    const result = await addGroupMembersService(req.user!.id, routeParam(req.params.id), req.body.memberIds);
+    const io = req.app.get("io");
+    for (const memberId of result.addedUserIds) io?.to(`user:${memberId}`).emit("conversation:updated", { conversationId: result.conversationId });
+    io?.to(`conversation:${result.conversationId}`).emit("conversation:updated", { conversationId: result.conversationId });
+    return res.status(201).json(result);
+  } catch (error) { return handleChatError(res, error); }
+}
+
+export async function removeGroupMember(req: Request, res: Response) {
+  try {
+    const result = await removeGroupMemberService(req.user!.id, routeParam(req.params.id), routeParam(req.params.userId));
+    const io = req.app.get("io");
+    io?.in(`user:${result.removedUserId}`).socketsLeave(`conversation:${result.conversationId}`);
+    io?.to(`user:${result.removedUserId}`).emit("conversation:updated", { conversationId: result.conversationId });
+    io?.to(`conversation:${result.conversationId}`).emit("conversation:updated", { conversationId: result.conversationId });
+    return res.json(result);
+  } catch (error) { return handleChatError(res, error); }
+}
+
+export async function muteConversation(req: Request, res: Response) {
+  try { return res.json(await setConversationMuted(req.user!.id, routeParam(req.params.id), req.body.muted)); }
   catch (error) { return handleChatError(res, error); }
 }
 
 export async function openCommunityChat(req: Request, res: Response) {
   return res.json(await openCommunityConversation(req.user!.id));
+}
+
+export async function openSdgChat(req: Request, res: Response) {
+  const sdgNumber = Number(routeParam(req.params.sdgId));
+  try { return res.json(await openSdgConversation(req.user!.id, sdgNumber)); }
+  catch (error) { return handleChatError(res, error); }
 }
 
 export async function openProjectChat(req: Request, res: Response) {
@@ -63,7 +103,7 @@ export async function sendMessageHttp(req: Request, res: Response) {
     return res.status(429).json({ error: `You are sending messages too quickly. Try again in ${rate.retryAfterSeconds} seconds.` });
   }
   try {
-    const result = await sendConversationMessage(req.user!.id, req.body.conversationId, req.body.content, req.body.attachmentUrl);
+    const result = await sendConversationMessage(req.user!.id, req.body.conversationId, req.body.content, req.body.attachmentId, req.body.clientMessageId);
     return res.status(201).json(result.message);
   } catch (error) { return handleChatError(res, error); }
 }
@@ -91,7 +131,19 @@ export async function searchUsers(req: Request, res: Response) {
 }
 
 export async function blockUser(req: Request, res: Response) {
-  try { return res.status(201).json(await blockChatUser(req.user!.id, routeParam(req.params.userId))); }
+  try {
+    const result = await blockChatUser(req.user!.id, routeParam(req.params.userId));
+    const io = req.app.get("io");
+    if (result.conversationId) {
+      const room = `conversation:${result.conversationId}`;
+      io?.in(`user:${req.user!.id}`).socketsLeave(room);
+      io?.in(`user:${result.blockedId}`).socketsLeave(room);
+      io?.to([`user:${req.user!.id}`, `user:${result.blockedId}`]).emit("conversation:updated", { conversationId: result.conversationId });
+    }
+    io?.to(`user:${req.user!.id}`).emit("presence:update", { userId: result.blockedId, online: false });
+    io?.to(`user:${result.blockedId}`).emit("presence:update", { userId: req.user!.id, online: false });
+    return res.status(201).json(result);
+  }
   catch (error) { return handleChatError(res, error); }
 }
 
@@ -105,7 +157,11 @@ export async function getBlockedUsers(req: Request, res: Response) {
 }
 
 export async function reportMessage(req: Request, res: Response) {
-  try { return res.status(201).json(await reportChatMessage(req.user!.id, routeParam(req.params.messageId), req.body.reason)); }
+  try {
+    const result = await reportChatMessage(req.user!.id, routeParam(req.params.messageId), req.body.reason);
+    req.app.get("io")?.to("role:ADMIN").emit("chat:report-created", { reportId: result.id });
+    return res.status(201).json(result);
+  }
   catch (error) { return handleChatError(res, error); }
 }
 
@@ -118,6 +174,8 @@ export async function moderateReport(req: Request, res: Response) {
     const reportId = routeParam(req.params.reportId);
     const result = await moderateChatReport(reportId, req.user!.id, req.body.action, req.body.note ?? "");
     await recordAdminAction(req.user!.id, `CHAT_REPORT_${req.body.action}`, "CHAT_REPORT", reportId, `Chat report ${req.body.action.toLowerCase()}.`);
+    if (req.body.action === "REMOVE_MESSAGE") req.app.get("io")?.to(`conversation:${result.conversationId}`).emit("message:removed", { conversationId: result.conversationId, messageId: result.messageId });
+    req.app.get("io")?.to("role:ADMIN").emit("chat:report-updated", { reportId: result.id, status: result.status });
     return res.json(result);
   }
   catch (error) { return handleChatError(res, error); }

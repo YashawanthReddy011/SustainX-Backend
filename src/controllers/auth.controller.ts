@@ -7,8 +7,6 @@ import { hashPassword, verifyPassword } from "../utils/password";
 import { signToken } from "../utils/jwt";
 import { revokeToken } from "../middleware/auth";
 import { recordAdminAction } from "../services/adminAudit.service";
-import { createLoginOtp, hashLoginOtp, loginOtpMatches, LOGIN_OTP_MAX_ATTEMPTS, LOGIN_OTP_TTL_MS } from "../utils/loginOtp";
-import { matchesPortalAccessKey, roleForLoginPortal, type LoginPortal } from "../utils/portalAccess";
 
 const GENERIC_RESET_RESPONSE = "If an account exists for that email, password reset instructions will be sent.";
 const GENERIC_VERIFY_RESPONSE = "If the account needs verification, a verification link will be sent.";
@@ -25,7 +23,6 @@ async function sendVerification(email: string, token: string, next?: string) {
 }
 
 export async function register(req: Request, res: Response) {
-  if (emailUnavailable(res)) return;
   const email = String(req.body.email).trim().toLowerCase();
   const users = await getCollection("User");
   if (await users.findOne({ email }, { projection: { _id: 1 } })) {
@@ -33,14 +30,26 @@ export async function register(req: Request, res: Response) {
   }
 
   try {
-    const { user, verificationToken } = await createPasswordAccount({
+    const user = await createPasswordAccount({
       name: req.body.name,
       email,
       password: req.body.password,
       role: "STUDENT",
     });
-    await sendVerification(email, verificationToken);
-    return res.status(201).json({ message: "Account created. Check your email to verify it before signing in." });
+    const token = signToken({ id: String(user._id), version: Number(user.tokenVersion ?? 0) });
+    return res.status(201).json({
+      message: "Account created successfully.",
+      token,
+      user: {
+        id: String(user._id),
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        avatarUrl: user.avatarUrl,
+        impactPoints: user.impactPoints,
+        emailVerified: true,
+      },
+    });
   } catch (error) {
     if (typeof error === "object" && error !== null && "code" in error && error.code === 11000) {
       return res.status(409).json({ error: "An account with this email already exists." });
@@ -52,8 +61,6 @@ export async function register(req: Request, res: Response) {
 export async function login(req: Request, res: Response) {
   const email = String(req.body.email).trim().toLowerCase();
   const password = String(req.body.password);
-  const portal = String(req.body.portal || "STUDENT") as LoginPortal;
-  const securityKey = String(req.body.securityKey || "");
   const users = await getCollection("User");
   const user = await users.findOne({ email });
   const passwordMatches = await verifyPassword(password, typeof user?.passwordHash === "string" ? user.passwordHash : undefined);
@@ -62,107 +69,18 @@ export async function login(req: Request, res: Response) {
     return res.status(401).json({ error: "Invalid email or password." });
   }
   if (user.status === "SUSPENDED") return res.status(403).json({ error: "This account is disabled." });
-  if (user.role !== roleForLoginPortal(portal) || !matchesPortalAccessKey(portal, securityKey)) {
-    return res.status(403).json({ error: "This account cannot use the selected sign-in option." });
-  }
-  if (user.emailVerified !== true) return res.status(403).json({ error: "Verify your email before signing in." });
-  if (emailUnavailable(res)) return;
-
-  const code = createLoginOtp();
-  const { token: challengeId, tokenHash: challengeHash } = createOneTimeToken();
-  const otpHash = hashLoginOtp(challengeId, code);
-  const expiresAt = new Date(Date.now() + LOGIN_OTP_TTL_MS);
-
-  await users.updateOne(
-    { _id: user._id },
-    {
-      $set: {
-        loginChallengeHash: challengeHash,
-        loginOtpHash: otpHash,
-        loginOtpExpiresAt: expiresAt,
-        loginOtpAttempts: 0,
-        loginOtpIssuedAt: new Date(),
-      },
-    }
-  );
-
-  try {
-    await sendAuthEmail(
-      email,
-      "Your SustainX sign-in code",
-      `Your SustainX sign-in code is ${code}. It expires in 10 minutes. If you did not try to sign in, you can ignore this email.`,
-      ""
-    );
-  } catch (error) {
+  // Older accounts may still have been created before email verification was
+  // removed. Upgrade them after a successful password check so existing auth
+  // and community access guards continue to work.
+  if (user.emailVerified !== true) {
     await users.updateOne(
-      { _id: user._id, loginChallengeHash: challengeHash },
-      { $unset: { loginChallengeHash: "", loginOtpHash: "", loginOtpExpiresAt: "", loginOtpAttempts: "", loginOtpIssuedAt: "" } }
+      { _id: user._id, status: { $ne: "SUSPENDED" } },
+      {
+        $set: { emailVerified: true, emailVerifiedAt: new Date() },
+        $unset: { verificationTokenHash: "", verificationTokenExpiresAt: "" },
+      }
     );
-    throw error;
   }
-
-  return res.status(202).json({
-    twoFactorRequired: true,
-    challengeId,
-    expiresInSeconds: LOGIN_OTP_TTL_MS / 1000,
-    message: "We sent a sign-in code to your email address.",
-  });
-}
-
-export async function verifyLoginCode(req: Request, res: Response) {
-  const email = String(req.body.email).trim().toLowerCase();
-  const challengeId = String(req.body.challengeId);
-  const code = String(req.body.code);
-  const challengeHash = hashOneTimeToken(challengeId);
-  const users = await getCollection("User");
-  const now = new Date();
-  const user = await users.findOne({
-    email,
-    emailVerified: true,
-    status: { $ne: "SUSPENDED" },
-    loginChallengeHash: challengeHash,
-    loginOtpExpiresAt: { $gt: now },
-    loginOtpAttempts: { $lt: LOGIN_OTP_MAX_ATTEMPTS },
-  });
-
-  if (!user || typeof user.loginOtpHash !== "string" || !loginOtpMatches(challengeId, code, user.loginOtpHash)) {
-    if (user) {
-      await users.updateOne(
-        {
-          _id: user._id,
-          loginChallengeHash: challengeHash,
-          loginOtpExpiresAt: { $gt: now },
-          loginOtpAttempts: { $lt: LOGIN_OTP_MAX_ATTEMPTS },
-        },
-        { $inc: { loginOtpAttempts: 1 } }
-      );
-    }
-    return res.status(400).json({ error: "Invalid or expired sign-in code." });
-  }
-
-  const consumed = await users.updateOne(
-    {
-      _id: user._id,
-      emailVerified: true,
-      status: { $ne: "SUSPENDED" },
-      loginChallengeHash: challengeHash,
-      loginOtpHash: user.loginOtpHash,
-      loginOtpExpiresAt: { $gt: now },
-      loginOtpAttempts: { $lt: LOGIN_OTP_MAX_ATTEMPTS },
-    },
-    {
-      $unset: {
-        loginChallengeHash: "",
-        loginOtpHash: "",
-        loginOtpExpiresAt: "",
-        loginOtpAttempts: "",
-        loginOtpIssuedAt: "",
-      },
-    }
-  );
-
-  if (!consumed.modifiedCount) return res.status(400).json({ error: "Invalid or expired sign-in code." });
-
   const token = signToken({ id: String(user._id), version: Number(user.tokenVersion ?? 0) });
   return res.json({
     token,
@@ -171,6 +89,7 @@ export async function verifyLoginCode(req: Request, res: Response) {
       name: user.name,
       email: user.email,
       role: user.role,
+      avatarUrl: user.avatarUrl,
       impactPoints: user.impactPoints,
       emailVerified: true,
     },
@@ -214,7 +133,7 @@ export async function forgotPassword(req: Request, res: Response) {
   if (emailUnavailable(res)) return;
   const email = String(req.body.email).trim().toLowerCase();
   const users = await getCollection("User");
-  const user = await users.findOne({ email, emailVerified: true, status: { $ne: "SUSPENDED" } });
+  const user = await users.findOne({ email, status: { $ne: "SUSPENDED" } });
 
   if (user) {
     const { token, tokenHash } = createOneTimeToken();
@@ -237,9 +156,9 @@ export async function resetPassword(req: Request, res: Response) {
   const tokenHash = hashOneTimeToken(String(req.body.token));
   const passwordHash = await hashPassword(String(req.body.password));
   const result = await (await getCollection("User")).updateOne(
-    { passwordResetTokenHash: tokenHash, passwordResetTokenExpiresAt: { $gt: new Date() }, emailVerified: true },
+    { passwordResetTokenHash: tokenHash, passwordResetTokenExpiresAt: { $gt: new Date() }, status: { $ne: "SUSPENDED" } },
     {
-      $set: { passwordHash, passwordChangedAt: new Date() },
+      $set: { passwordHash, passwordChangedAt: new Date(), emailVerified: true, emailVerifiedAt: new Date() },
       $inc: { tokenVersion: 1 },
       $unset: { passwordResetTokenHash: "", passwordResetTokenExpiresAt: "" },
     }
@@ -256,13 +175,12 @@ export async function logout(req: Request, res: Response) {
 export async function me(req: Request, res: Response) {
   const user = await (await getCollection("User")).findOne(
     { _id: req.user!.id },
-    { projection: { name: 1, email: 1, role: 1, impactPoints: 1, emailVerified: 1 } }
+    { projection: { name: 1, email: 1, role: 1, impactPoints: 1, emailVerified: 1, avatarUrl: 1 } }
   );
   return res.json(user ? toApiDocument(user) : null);
 }
 
 export async function createAdminAccount(req: Request, res: Response) {
-  if (emailUnavailable(res)) return;
   const email = String(req.body.email).trim().toLowerCase();
   const users = await getCollection("User");
   if (await users.findOne({ email }, { projection: { _id: 1 } })) {
@@ -270,13 +188,12 @@ export async function createAdminAccount(req: Request, res: Response) {
   }
 
   try {
-    const { user, verificationToken } = await createPasswordAccount({
+    const user = await createPasswordAccount({
       name: req.body.name,
       email,
       password: req.body.password,
       role: req.body.role,
     });
-    await sendVerification(email, verificationToken);
     await recordAdminAction(req.user!.id, "USER_CREATED", "USER", String(user._id), `Created ${user.role.toLowerCase()} account.`);
     return res.status(201).json({
       id: String(user._id),
@@ -286,7 +203,7 @@ export async function createAdminAccount(req: Request, res: Response) {
       points: 0,
       activities: 0,
       status: user.status,
-      emailVerified: false,
+      emailVerified: true,
     });
   } catch (error) {
     if (typeof error === "object" && error !== null && "code" in error && error.code === 11000) {

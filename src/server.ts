@@ -9,7 +9,7 @@ import { Server as SocketServer } from "socket.io";
 
 import { env } from "./config/env";
 import { ensureAuthIndexes, resolveTokenUser } from "./middleware/auth";
-import { ChatServiceError, consumeChatMessageRateLimit, ensureChatIndexes, getChatPresenceRecipientIds, getChatRoomForSocket, getCurrentConversationMemberIds, markSocketMessageRead, sendConversationMessage } from "./services/chat.service";
+import { ChatServiceError, consumeChatMessageRateLimit, ensureChatIndexes, getChatPresenceRecipientIds, getChatRoomForSocket, markSocketMessageDelivered, markSocketMessageRead, sendConversationMessage } from "./services/chat.service";
 import { ensureAdminAuditIndex } from "./services/adminAudit.service";
 import { ensureDatabaseIndexes } from "./services/databaseIndexes.service";
 import { markKnownDemoFixtures } from "./services/demoFixtures.service";
@@ -31,6 +31,11 @@ import { logger } from "./utils/logger";
 
 const app = express();
 app.set("trust proxy", env.trustProxyHops);
+
+function logChatSocketFailure(event: string, userId: string, error: unknown) {
+  if (error instanceof ChatServiceError && error.status < 500) return;
+  logger.error("Chat socket event failed.", { event, userId, ...logger.formatError(error) });
+}
 
 const isDevelopmentLanOrigin = (origin: string): boolean => {
   try {
@@ -100,6 +105,7 @@ async function start() {
   const io = new SocketServer(httpServer, {
     cors: { origin: corsOrigin, credentials: true },
   });
+  app.set("io", io);
 
   io.use((socket, next) => {
     void (async () => {
@@ -109,14 +115,19 @@ async function start() {
       if (!resolved) throw new Error("Unauthorized");
       socket.data.token = token;
       socket.data.user = resolved.user;
-    })().then(() => next()).catch(() => next(new Error("Unauthorized")));
+  })().then(() => next()).catch((error) => {
+    logger.warn("Rejected an unauthenticated chat socket connection.", logger.formatError(error));
+    next(new Error("Unauthorized"));
+  });
   });
 
   const onlineSockets = new Map<string, Set<string>>();
+  const typingStarts = new Map<string, number>();
   io.on("connection", (socket) => {
     const initialUser = socket.data.user as { id: string; role: string };
     const userId = initialUser.id;
     socket.join(`user:${userId}`);
+    if (initialUser.role === "ADMIN") socket.join("role:ADMIN");
     const sockets = onlineSockets.get(userId) ?? new Set<string>();
     sockets.add(socket.id);
     onlineSockets.set(userId, sockets);
@@ -133,6 +144,22 @@ async function start() {
       return resolved.user;
     };
 
+    let lastPresenceSyncAt = 0;
+    socket.on("presence:sync", () => {
+      if (Date.now() - lastPresenceSyncAt < 1000) return;
+      lastPresenceSyncAt = Date.now();
+      void (async () => {
+        try {
+          const user = await getCurrentUser();
+          const memberIds = await getChatPresenceRecipientIds(user.id);
+          socket.emit("presence:list", { userIds: memberIds.filter((memberId) => onlineSockets.has(memberId)) });
+        } catch (error) {
+          logChatSocketFailure("presence:sync", userId, error);
+          if (error instanceof ChatServiceError && error.status === 401) socket.disconnect(true);
+        }
+      })();
+    });
+
     socket.on("conversation:join", (payload: unknown, acknowledge?: (result: unknown) => void) => {
       void (async () => {
         try {
@@ -145,6 +172,7 @@ async function start() {
           if (presenceRooms.length) io.to(presenceRooms).emit("presence:update", { userId: user.id, online: true });
           acknowledge?.({ ok: true });
         } catch (error) {
+          logChatSocketFailure("conversation:join", userId, error);
           if (error instanceof ChatServiceError && error.status === 401) socket.disconnect(true);
           acknowledge?.({ ok: false, error: error instanceof Error ? error.message : "Unable to join conversation." });
         }
@@ -160,34 +188,72 @@ async function start() {
       void (async () => {
         try {
           const user = await getCurrentUser();
-          const data = typeof payload === "object" && payload !== null ? payload as { conversationId?: unknown; content?: unknown; attachmentUrl?: unknown } : {};
+          const data = typeof payload === "object" && payload !== null ? payload as { conversationId?: unknown; content?: unknown; attachmentId?: unknown; clientMessageId?: unknown } : {};
           const conversationId = typeof data.conversationId === "string" ? data.conversationId : "";
           const content = typeof data.content === "string" ? data.content : "";
-          const attachmentUrl = typeof data.attachmentUrl === "string" ? data.attachmentUrl : undefined;
+          const attachmentId = typeof data.attachmentId === "string" ? data.attachmentId : undefined;
+          const clientMessageId = typeof data.clientMessageId === "string" ? data.clientMessageId : undefined;
           const room = `conversation:${conversationId}`;
           if (!conversationId || !socket.rooms.has(room)) throw new ChatServiceError(403, "Join this conversation before sending a message.");
 
           const rate = await consumeChatMessageRateLimit(user.id, 30, 60_000);
           if (!rate.allowed) throw new ChatServiceError(429, `You are sending messages too quickly. Try again in ${rate.retryAfterSeconds} seconds.`);
 
-          const result = await sendConversationMessage(user.id, conversationId, content, attachmentUrl);
+          const result = await sendConversationMessage(user.id, conversationId, content, attachmentId, clientMessageId);
           const deliveryRooms = result.deliveryRecipientIds.map((id) => `user:${id}`);
           if (deliveryRooms.length) io.to(deliveryRooms).emit("message:new", result.message);
+          const deliveredTo = result.deliveryRecipientIds.filter((id) => id !== user.id && onlineSockets.has(id));
+          if (deliveredTo.length) {
+            try {
+              await markSocketMessageDelivered(conversationId, result.message.id, deliveredTo);
+              io.to(`user:${user.id}`).emit("message:delivery", { conversationId, messageId: result.message.id, deliveredTo });
+            } catch (error) {
+              logger.error("Unable to store a chat delivery receipt.", logger.formatError(error));
+            }
+          }
           for (const recipientId of result.recipientIds) {
             io.to(`user:${recipientId}`).emit("notification:new", {
               conversationId,
               messageId: result.message.id,
               title: result.message.author.name,
+              body: result.message.content || (result.message.attachmentType === "IMAGE" ? "Shared an image" : "Shared a file"),
               createdAt: result.message.createdAt,
             });
           }
           acknowledge?.({ ok: true, message: result.message });
         } catch (error) {
+          logChatSocketFailure("message:send", userId, error);
           if (error instanceof ChatServiceError && error.status === 401) socket.disconnect(true);
           acknowledge?.({ ok: false, error: error instanceof Error ? error.message : "Unable to send message." });
         }
       })();
     });
+
+    const updateTyping = (payload: unknown, typing: boolean) => {
+      void (async () => {
+        try {
+          const user = await getCurrentUser();
+          const conversationId = typeof payload === "object" && payload !== null
+            ? String((payload as { conversationId?: unknown }).conversationId ?? "")
+            : "";
+          const room = `conversation:${conversationId}`;
+          if (!conversationId || !socket.rooms.has(room)) return;
+          const { memberUserIds } = await getChatRoomForSocket(user.id, conversationId);
+          const key = `${user.id}:${conversationId}`;
+          const now = Date.now();
+          const lastSentAt = typingStarts.get(key) ?? 0;
+          if (now - lastSentAt < (typing ? 900 : 250)) return;
+          typingStarts.set(key, now);
+          const recipientRooms = memberUserIds.filter((memberId) => memberId !== user.id).map((memberId) => `user:${memberId}`);
+          if (recipientRooms.length) io.to(recipientRooms).emit("typing:update", { conversationId, userId: user.id, typing });
+        } catch (error) {
+          logChatSocketFailure(typing ? "typing:start" : "typing:stop", userId, error);
+          if (error instanceof ChatServiceError && error.status === 401) socket.disconnect(true);
+        }
+      })();
+    };
+    socket.on("typing:start", (payload: unknown) => updateTyping(payload, true));
+    socket.on("typing:stop", (payload: unknown) => updateTyping(payload, false));
 
     socket.on("conversation:read", (payload: unknown, acknowledge?: (result: unknown) => void) => {
       void (async () => {
@@ -198,11 +264,13 @@ async function start() {
           const messageId = typeof data.messageId === "string" ? data.messageId : "";
           const room = `conversation:${conversationId}`;
           if (!conversationId || !messageId || !socket.rooms.has(room)) throw new ChatServiceError(403, "Join this conversation before updating read status.");
-          const { receipt, memberUserIds } = await markSocketMessageRead(user.id, conversationId, messageId);
+          const { receipt } = await markSocketMessageRead(user.id, conversationId, messageId);
+          const { memberUserIds } = await getChatRoomForSocket(user.id, conversationId);
           const receiptRooms = memberUserIds.map((memberId) => `user:${memberId}`);
           if (receiptRooms.length) io.to(receiptRooms).emit("conversation:read", receipt);
           acknowledge?.({ ok: true });
         } catch (error) {
+          logChatSocketFailure("conversation:read", userId, error);
           if (error instanceof ChatServiceError && error.status === 401) socket.disconnect(true);
           acknowledge?.({ ok: false, error: error instanceof Error ? error.message : "Unable to update read status." });
         }
@@ -212,6 +280,7 @@ async function start() {
     socket.on("disconnect", () => {
       const userSockets = onlineSockets.get(userId);
       userSockets?.delete(socket.id);
+      for (const key of typingStarts.keys()) if (key.startsWith(`${userId}:`)) typingStarts.delete(key);
       if (userSockets?.size === 0) {
         onlineSockets.delete(userId);
         void getChatPresenceRecipientIds(userId).then((memberIds) => {

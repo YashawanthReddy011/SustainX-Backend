@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { getCollection, toApiDocument } from "../config/db";
 import type { Role } from "../types";
+import { logger } from "../utils/logger";
+import { createChatAttachmentUrl } from "../utils/chatAttachment";
 
-export type ChatKind = "DIRECT" | "GROUP" | "COMMUNITY" | "PROJECT" | "CHALLENGE";
+export type ChatKind = "DIRECT" | "GROUP" | "COMMUNITY" | "SDG" | "PROJECT" | "CHALLENGE";
 
 export class ChatServiceError extends Error {
   constructor(public status: number, message: string) {
@@ -21,6 +23,7 @@ export async function ensureChatIndexes() {
   await (await getCollection("ConversationMember")).createIndex({ conversationId: 1, userId: 1 }, { unique: true, name: "chat_member_unique" });
   await (await getCollection("ConversationMember")).createIndex({ userId: 1, joinedAt: -1 }, { name: "chat_member_user" });
   await (await getCollection("Message")).createIndex({ conversationId: 1, createdAt: -1, _id: -1 }, { name: "chat_message_history" });
+  await (await getCollection("Message")).createIndex({ userId: 1, conversationId: 1, clientMessageId: 1 }, { unique: true, partialFilterExpression: { clientMessageId: { $type: "string" } }, name: "chat_message_client_id" });
   await (await getCollection("MessageReport")).createIndex({ messageId: 1, reporterId: 1 }, { unique: true, name: "chat_reporter_unique" });
   await (await getCollection("UserBlock")).createIndex({ blockerId: 1, blockedId: 1 }, { unique: true, name: "chat_block_unique" });
   await (await getCollection("Notification")).createIndex({ userId: 1, read: 1, createdAt: -1 }, { name: "notification_unread" });
@@ -93,6 +96,28 @@ export async function openCommunityConversation(userId: string) {
   return toApiDocument(conversation);
 }
 
+export async function openSdgConversation(userId: string, sdgNumber: number) {
+  if (!Number.isInteger(sdgNumber) || sdgNumber < 1 || sdgNumber > 17) throw new ChatServiceError(400, "Choose an SDG from 1 to 17.");
+  const sdg = await (await getCollection("Sdg")).findOne({ _id: sdgNumber, isActive: { $ne: false } }, { projection: { name: 1 } });
+  if (!sdg) throw new ChatServiceError(404, "SDG not found.");
+  const contextKey = `SDG:${sdgNumber}`;
+  const conversations = await getCollection("Conversation");
+  let conversation = await conversations.findOne({ contextKey });
+  if (!conversation) {
+    const created = { _id: randomUUID(), type: "SDG", title: `SDG ${sdgNumber}: ${sdg.name} Community`, contextId: String(sdgNumber), contextKey, createdBy: userId, createdAt: new Date(), updatedAt: new Date() };
+    try {
+      await conversations.insertOne(created);
+      conversation = created;
+    } catch (error) {
+      if (!duplicateKey(error)) throw error;
+      conversation = await conversations.findOne({ contextKey });
+    }
+  }
+  if (!conversation) throw new ChatServiceError(500, "Unable to open this SDG community.");
+  await addMember(String(conversation._id), userId);
+  return toApiDocument(conversation);
+}
+
 export async function openContextConversation(kind: "PROJECT" | "CHALLENGE", contextId: string, userId: string) {
   const context = await authorizeContext(kind, contextId, userId);
   const conversations = await getCollection("Conversation");
@@ -143,11 +168,13 @@ export async function createDirectConversation(userId: string, otherUserId: stri
   return toApiDocument(conversation);
 }
 
-export async function createGroupConversation(userId: string, title: string, memberEmails: string[]) {
-  const uniqueEmails = [...new Set(memberEmails.map((email) => email.trim().toLowerCase()).filter(Boolean))];
+export async function createGroupConversation(userId: string, title: string, requestedMemberIds: string[]) {
+  const uniqueMemberIds = [...new Set(requestedMemberIds.map((id) => id.trim()).filter(Boolean))];
+  if (!uniqueMemberIds.length) throw new ChatServiceError(400, "Select at least one other member for this group.");
   const users = await getCollection("User");
-  const invitees = uniqueEmails.length ? await users.find({ email: { $in: uniqueEmails }, status: "ACTIVE", emailVerified: true }, { projection: { _id: 1 } }).toArray() : [];
-  if (invitees.length !== uniqueEmails.length) throw new ChatServiceError(400, "One or more invited accounts were not found or are not verified.");
+  if (uniqueMemberIds.includes(userId)) throw new ChatServiceError(400, "You are added to the group automatically.");
+  const invitees = uniqueMemberIds.length ? await users.find({ _id: { $in: uniqueMemberIds }, status: "ACTIVE", emailVerified: true }, { projection: { _id: 1 } }).toArray() : [];
+  if (invitees.length !== uniqueMemberIds.length) throw new ChatServiceError(400, "One or more selected accounts were not found or are not verified.");
   const memberIds = [...new Set([userId, ...invitees.map((user) => String(user._id))])];
   if (memberIds.length > 50) throw new ChatServiceError(400, "A group can have up to 50 members.");
 
@@ -155,6 +182,52 @@ export async function createGroupConversation(userId: string, title: string, mem
   await (await getCollection("Conversation")).insertOne(conversation);
   for (const id of memberIds) await addMember(conversation._id, id);
   return toApiDocument(conversation);
+}
+
+async function assertGroupAdmin(userId: string, conversationId: string) {
+  const { conversation } = await assertConversationMember(userId, conversationId);
+  if (conversation.type !== "GROUP") throw new ChatServiceError(400, "This conversation is not a group chat.");
+  const role = await getUserRole(userId);
+  if (conversation.createdBy !== userId && role !== "ADMIN") throw new ChatServiceError(403, "Only the group creator or a SustainX administrator can manage this group.");
+  return conversation;
+}
+
+export async function updateGroupTitle(userId: string, conversationId: string, titleInput: string) {
+  await assertGroupAdmin(userId, conversationId);
+  const title = titleInput.trim();
+  if (title.length < 2 || title.length > 100) throw new ChatServiceError(400, "Group names must be between 2 and 100 characters.");
+  await (await getCollection("Conversation")).updateOne({ _id: conversationId }, { $set: { title, updatedAt: new Date() } });
+  return { id: conversationId, title };
+}
+
+export async function addGroupMembers(userId: string, conversationId: string, requestedMemberIds: string[]) {
+  await assertGroupAdmin(userId, conversationId);
+  const uniqueMemberIds = [...new Set(requestedMemberIds.map((id) => id.trim()).filter(Boolean))];
+  if (!uniqueMemberIds.length) throw new ChatServiceError(400, "Choose at least one member to add.");
+  const existing = await (await getCollection("ConversationMember")).find({ conversationId }, { projection: { userId: 1 } }).toArray();
+  const existingIds = new Set(existing.map((item) => String(item.userId)));
+  const newIds = uniqueMemberIds.filter((id) => !existingIds.has(id));
+  if (!newIds.length) throw new ChatServiceError(400, "Those members are already in this group.");
+  if (existingIds.size + newIds.length > 50) throw new ChatServiceError(400, "A group can have up to 50 members.");
+  const users = await (await getCollection("User")).find({ _id: { $in: newIds }, status: "ACTIVE", emailVerified: true }, { projection: { _id: 1 } }).toArray();
+  if (users.length !== newIds.length) throw new ChatServiceError(400, "One or more selected accounts are unavailable.");
+  for (const id of newIds) await addMember(conversationId, id);
+  return { conversationId, addedUserIds: newIds };
+}
+
+export async function removeGroupMember(userId: string, conversationId: string, memberId: string) {
+  const conversation = await assertGroupAdmin(userId, conversationId);
+  if (memberId === conversation.createdBy) throw new ChatServiceError(400, "The group creator cannot be removed.");
+  if (memberId === userId && conversation.createdBy !== userId) throw new ChatServiceError(400, "Ask the group creator to remove you from this group.");
+  const result = await (await getCollection("ConversationMember")).deleteOne({ conversationId, userId: memberId });
+  if (!result.deletedCount) throw new ChatServiceError(404, "Group member not found.");
+  return { conversationId, removedUserId: memberId };
+}
+
+export async function setConversationMuted(userId: string, conversationId: string, muted: boolean) {
+  await assertConversationMember(userId, conversationId);
+  await (await getCollection("ConversationMember")).updateOne({ conversationId, userId }, { $set: { muted } });
+  return { conversationId, muted };
 }
 
 async function validateContextMembership(conversation: any, userId: string) {
@@ -238,6 +311,10 @@ export async function assertConversationMember(userId: string, conversationId: s
   if (!conversation) throw new ChatServiceError(404, "Conversation not found.");
   const member = await (await getCollection("ConversationMember")).findOne({ conversationId, userId });
   if (!member || !(await validateContextMembership(conversation, userId))) throw new ChatServiceError(403, "You are not a member of this conversation.");
+  if (conversation.type === "DIRECT") {
+    const otherMember = await (await getCollection("ConversationMember")).findOne({ conversationId, userId: { $ne: userId } }, { projection: { userId: 1 } });
+    if (otherMember && await isBlockedEitherWay(userId, String(otherMember.userId))) throw new ChatServiceError(403, "This direct conversation is blocked.");
+  }
   return { conversation, member };
 }
 
@@ -254,11 +331,11 @@ export async function listChatUsers(userId: string, query: string) {
   const escaped = query.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const users = await (await getCollection("User")).find(
     { _id: { $ne: userId }, status: "ACTIVE", emailVerified: true, $or: [{ name: { $regex: escaped, $options: "i" } }, { email: { $regex: escaped, $options: "i" } }] },
-    { projection: { name: 1, email: 1, role: 1 } }
+    { projection: { name: 1, email: 1, role: 1, avatarUrl: 1 } }
   ).limit(20).toArray();
   const blocks = await (await getCollection("UserBlock")).find({ $or: [{ blockerId: userId }, { blockedId: userId }] }).toArray();
   const blockedIds = new Set(blocks.flatMap((item) => [String(item.blockerId), String(item.blockedId)]).filter((id) => id !== userId));
-  return users.filter((user) => !blockedIds.has(String(user._id))).map((user) => ({ id: String(user._id), name: user.name, email: user.email, role: user.role }));
+  return users.filter((user) => !blockedIds.has(String(user._id))).map((user) => ({ id: String(user._id), name: user.name, email: user.email, role: user.role, avatarUrl: typeof user.avatarUrl === "string" ? user.avatarUrl : undefined }));
 }
 
 export async function listConversations(userId: string, skip = 0, limit = 100) {
@@ -271,7 +348,7 @@ export async function listConversations(userId: string, skip = 0, limit = 100) {
   ]);
   const membersByConversation = new Map<string, any[]>();
   for (const item of allMembers) membersByConversation.set(item.conversationId, [...(membersByConversation.get(item.conversationId) ?? []), item]);
-  const users = await (await getCollection("User")).find({ _id: { $in: [...new Set(allMembers.map((item) => item.userId))] } }, { projection: { name: 1, role: 1 } }).toArray();
+  const users = await (await getCollection("User")).find({ _id: { $in: [...new Set(allMembers.map((item) => item.userId))] } }, { projection: { name: 1, role: 1, avatarUrl: 1 } }).toArray();
   const userById = new Map(users.map((item) => [String(item._id), item]));
   const memberByConversation = new Map(memberships.map((item) => [item.conversationId, item]));
   const blocked = await getBlockedParticipants(userId);
@@ -292,7 +369,8 @@ export async function listConversations(userId: string, skip = 0, limit = 100) {
       lastActivityAt: lastMessage?.createdAt ?? conversation.updatedAt ?? conversation.createdAt,
       lastMessage: lastMessage && blocked.has(String(lastMessage.userId)) ? null : lastMessage ? toChatMessage(lastMessage, userById.get(String(lastMessage.userId))) : null,
       unreadCount,
-      members: members.map((item) => ({ id: String(item.userId), name: userById.get(String(item.userId))?.name ?? "SustainX member", role: userById.get(String(item.userId))?.role ?? "STUDENT" })),
+      muted: Boolean(membership.muted),
+      members: members.map((item) => ({ id: String(item.userId), name: userById.get(String(item.userId))?.name ?? "SustainX member", role: userById.get(String(item.userId))?.role ?? "STUDENT", avatarUrl: userById.get(String(item.userId))?.avatarUrl })),
       otherUserId: conversation.type === "DIRECT" ? members.find((item) => item.userId !== userId)?.userId : undefined,
     };
   }));
@@ -300,14 +378,21 @@ export async function listConversations(userId: string, skip = 0, limit = 100) {
 }
 
 function toChatMessage(message: any, author?: any, readBy: string[] = []) {
+	const attachmentUrl = message.attachmentPublicId && message.attachmentFormat && message.attachmentResourceType
+		? createChatAttachmentUrl(message.attachmentPublicId, message.attachmentFormat, message.attachmentResourceType)
+		: message.attachmentUrl;
   return {
     id: String(message._id),
     conversationId: String(message.conversationId),
     content: message.content ?? "",
-    attachmentUrl: message.attachmentUrl,
+    attachmentUrl,
     attachmentType: message.attachmentType,
+    attachmentName: message.attachmentName,
+    attachmentMimeType: message.attachmentMimeType,
+    attachmentSize: message.attachmentSize,
+    deliveredTo: message.deliveredTo ?? [],
     createdAt: message.createdAt,
-    author: { id: String(message.userId), name: author?.name ?? "SustainX member", role: author?.role ?? "STUDENT" },
+    author: { id: String(message.userId), name: author?.name ?? "SustainX member", role: author?.role ?? "STUDENT", avatarUrl: author?.avatarUrl },
     readBy,
   };
 }
@@ -345,7 +430,7 @@ export async function getConversationMessages(userId: string, conversationId: st
   const nextCursor = hasMore && page.length ? encodeCursor(page[page.length - 1]) : null;
   page.reverse();
   const members = await (await getCollection("ConversationMember")).find({ conversationId }).toArray();
-  const users = await (await getCollection("User")).find({ _id: { $in: [...new Set([...page.map((item) => String(item.userId)), ...members.map((item) => String(item.userId))])] } }, { projection: { name: 1, role: 1 } }).toArray();
+  const users = await (await getCollection("User")).find({ _id: { $in: [...new Set([...page.map((item) => String(item.userId)), ...members.map((item) => String(item.userId))])] } }, { projection: { name: 1, role: 1, avatarUrl: 1 } }).toArray();
   const usersById = new Map(users.map((item) => [String(item._id), item]));
   const messages = page.map((item) => {
     const readBy = members.filter((member) => member.userId !== item.userId && member.lastReadAt && new Date(member.lastReadAt) >= new Date(item.createdAt)).map((member) => String(member.userId));
@@ -360,16 +445,19 @@ export async function searchConversationMessages(userId: string, conversationId:
   const blocked = await getBlockedParticipants(userId);
   const filter = { conversationId, moderationStatus: { $ne: "REMOVED" }, content: { $regex: escaped, $options: "i" }, ...blockedFilter(blocked) };
   const rows = await (await getCollection("Message")).find(filter).sort({ createdAt: -1 }).limit(50).toArray();
-  const users = await (await getCollection("User")).find({ _id: { $in: [...new Set(rows.map((item) => String(item.userId)))] } }, { projection: { name: 1, role: 1 } }).toArray();
+  const users = await (await getCollection("User")).find({ _id: { $in: [...new Set(rows.map((item) => String(item.userId)))] } }, { projection: { name: 1, role: 1, avatarUrl: 1 } }).toArray();
   const byId = new Map(users.map((item) => [String(item._id), item]));
   return rows.reverse().map((item) => toChatMessage(item, byId.get(String(item.userId))));
 }
 
-export async function sendConversationMessage(userId: string, conversationId: string, contentInput: string, attachmentUrl?: string) {
+export async function sendConversationMessage(userId: string, conversationId: string, contentInput: string, attachmentId?: string, clientMessageId?: string) {
   const { conversation } = await assertConversationMember(userId, conversationId);
   const content = contentInput.trim();
-  if (!content && !attachmentUrl) throw new ChatServiceError(400, "Write a message or attach an image.");
-  if (content.length > 1000) throw new ChatServiceError(400, "Messages can contain up to 1000 characters.");
+  if (!content && !attachmentId) throw new ChatServiceError(400, "Write a message or attach a file.");
+  if (content.length > 4000) throw new ChatServiceError(400, "Messages can contain up to 4,000 characters.");
+  if (clientMessageId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientMessageId)) {
+    throw new ChatServiceError(400, "Invalid message identifier.");
+  }
 
   const currentMemberIds = await getCurrentConversationMemberIds(conversationId);
   if (!currentMemberIds.includes(userId)) throw new ChatServiceError(403, "You are no longer a member of this conversation.");
@@ -379,36 +467,58 @@ export async function sendConversationMessage(userId: string, conversationId: st
   const memberRows = await (await getCollection("ConversationMember")).find({ conversationId }).toArray();
   const otherIds = currentMemberIds.filter((id) => id !== userId);
   if (conversation.type === "DIRECT" && otherIds.length && await isBlockedEitherWay(userId, otherIds[0])) throw new ChatServiceError(403, "This conversation is blocked.");
-
-  if (attachmentUrl) {
-    const media = await (await getCollection("Media")).findOne({ url: attachmentUrl, userId, mimeType: { $in: ["image/jpeg", "image/png", "image/webp", "image/gif"] } }, { projection: { _id: 1 } });
-    if (!media) throw new ChatServiceError(400, "Upload an image using the chat attachment button first.");
-  }
-
-  const user = await (await getCollection("User")).findOne({ _id: userId, status: "ACTIVE", emailVerified: true }, { projection: { name: 1, role: 1 } });
-  if (!user) throw new ChatServiceError(401, "User not found.");
-  const message = {
-    _id: randomUUID(), conversationId, userId, content,
-    ...(attachmentUrl ? { attachmentUrl, attachmentType: "IMAGE" } : {}),
-    moderationStatus: "VISIBLE", createdAt: new Date(),
-  };
-  await (await getCollection("Message")).insertOne(message);
-  await (await getCollection("Conversation")).updateOne({ _id: conversationId }, { $set: { lastMessageAt: message.createdAt, updatedAt: message.createdAt } });
-
   const targetIds = otherIds.filter(Boolean);
   const [blockedByRecipients, blockedBySender] = await Promise.all([
     targetIds.length ? (await getCollection("UserBlock")).find({ blockerId: { $in: targetIds }, blockedId: userId }).toArray() : Promise.resolve([]),
     targetIds.length ? getBlockedParticipants(userId) : Promise.resolve(new Set<string>()),
   ]);
   const hiddenFrom = new Set([...blockedByRecipients.map((item) => String(item.blockerId)), ...blockedBySender]);
+
+  let attachment: any = null;
+  if (attachmentId) {
+    attachment = await (await getCollection("Media")).findOne({ _id: attachmentId, userId, conversationId, category: "CHAT_ATTACHMENT" }, { projection: { url: 1, publicId: 1, resourceType: 1, format: 1, fileName: 1, mimeType: 1, size: 1 } });
+    if (!attachment) throw new ChatServiceError(400, "Upload the attachment to this conversation before sending it.");
+  }
+
+  const user = await (await getCollection("User")).findOne({ _id: userId, status: "ACTIVE", emailVerified: true }, { projection: { name: 1, role: 1, avatarUrl: 1 } });
+  if (!user) throw new ChatServiceError(401, "User not found.");
+  if (clientMessageId) {
+    const prior = await (await getCollection("Message")).findOne({ userId, conversationId, clientMessageId });
+    if (prior) return { message: toChatMessage(prior, user), recipientIds: [], deliveryRecipientIds: currentMemberIds.filter((id) => !hiddenFrom.has(id)) };
+  }
+
+  const message = {
+    _id: randomUUID(), conversationId, userId, content,
+    ...(attachment ? { attachmentId, attachmentPublicId: attachment.publicId, attachmentResourceType: attachment.resourceType, attachmentFormat: attachment.format, attachmentType: attachment.mimeType.startsWith("image/") ? "IMAGE" : "FILE", attachmentName: attachment.fileName, attachmentMimeType: attachment.mimeType, attachmentSize: attachment.size } : {}),
+    ...(clientMessageId ? { clientMessageId } : {}),
+    moderationStatus: "VISIBLE", createdAt: new Date(),
+  };
+  try {
+    await (await getCollection("Message")).insertOne(message);
+  } catch (error) {
+    if (!clientMessageId || !duplicateKey(error)) throw error;
+    const prior = await (await getCollection("Message")).findOne({ userId, conversationId, clientMessageId });
+    if (!prior) throw error;
+    return { message: toChatMessage(prior, user), recipientIds: [], deliveryRecipientIds: currentMemberIds.filter((id) => !hiddenFrom.has(id)) };
+  }
+  try {
+    await (await getCollection("Conversation")).updateOne({ _id: conversationId }, { $set: { lastMessageAt: message.createdAt, updatedAt: message.createdAt } });
+  } catch (error) {
+    logger.error("Chat message was saved but conversation activity was not updated.", logger.formatError(error));
+  }
+
   const memberByUserId = new Map(memberRows.map((member) => [String(member.userId), member]));
   const notificationTargets = currentMemberIds.filter((id) => id !== userId && !memberByUserId.get(id)?.muted && !hiddenFrom.has(id));
   if (notificationTargets.length) {
-    await (await getCollection("Notification")).insertMany(notificationTargets.map((recipientId) => ({
-      _id: randomUUID(), userId: recipientId, title: conversation.title || user.name || "New message",
-      message: content ? `${user.name}: ${content.slice(0, 140)}` : `${user.name} shared an image.`,
-      conversationId, chatMessageId: message._id, createdAt: message.createdAt, read: false,
-    })));
+    try {
+      await (await getCollection("Notification")).insertMany(notificationTargets.map((recipientId) => ({
+        _id: randomUUID(), userId: recipientId, title: conversation.title || user.name || "New message",
+        message: content ? `${user.name}: ${content.slice(0, 140)}` : `${user.name} shared ${attachment?.mimeType?.startsWith("image/") ? "an image" : "a file"}.`,
+        conversationId, chatMessageId: message._id, createdAt: message.createdAt, read: false,
+      })));
+    } catch (error) {
+      logger.error("Chat message was saved but notification records could not be created.", logger.formatError(error));
+    }
   }
 
   return {
@@ -438,7 +548,9 @@ export async function blockChatUser(userId: string, blockedId: string) {
   if (!(await target.findOne({ _id: blockedId, status: "ACTIVE" }, { projection: { _id: 1 } }))) throw new ChatServiceError(404, "User not found.");
   const _id = `${userId}:${blockedId}`;
   await (await getCollection("UserBlock")).updateOne({ _id }, { $setOnInsert: { _id, blockerId: userId, blockedId, createdAt: new Date() } }, { upsert: true });
-  return { blockedId };
+  const directKey = [userId, blockedId].sort().join("|");
+  const conversation = await (await getCollection("Conversation")).findOne({ type: "DIRECT", directKey }, { projection: { _id: 1 } });
+  return { blockedId, conversationId: conversation ? String(conversation._id) : undefined };
 }
 
 export async function unblockChatUser(userId: string, blockedId: string) {
@@ -477,7 +589,10 @@ export async function listChatModerationReports() {
     ]);
     const author = message ? await (await getCollection("User")).findOne({ _id: message.userId }, { projection: { name: 1, email: 1 } }) : null;
     const conversation = await (await getCollection("Conversation")).findOne({ _id: report.conversationId }, { projection: { title: 1, type: 1 } });
-    result.push({ id: String(report._id), messageId: String(report.messageId), conversationId: String(report.conversationId), reason: report.reason, createdAt: report.createdAt, reporter: { id: String(report.reporterId), name: reporter?.name ?? "Unknown", email: reporter?.email ?? "" }, author: { id: String(message?.userId ?? ""), name: author?.name ?? "Unknown", email: author?.email ?? "" }, content: message?.content ?? "[message unavailable]", attachmentUrl: message?.attachmentUrl, conversation: conversation?.title || conversation?.type || "Chat" });
+    const attachmentUrl = message?.attachmentPublicId && message?.attachmentFormat && message?.attachmentResourceType
+      ? createChatAttachmentUrl(message.attachmentPublicId, message.attachmentFormat, message.attachmentResourceType)
+      : message?.attachmentUrl;
+    result.push({ id: String(report._id), messageId: String(report.messageId), conversationId: String(report.conversationId), reason: report.reason, createdAt: report.createdAt, reporter: { id: String(report.reporterId), name: reporter?.name ?? "Unknown", email: reporter?.email ?? "" }, author: { id: String(message?.userId ?? ""), name: author?.name ?? "Unknown", email: author?.email ?? "" }, content: message?.content ?? "[message unavailable]", attachmentUrl, conversation: conversation?.title || conversation?.type || "Chat" });
   }
   return result;
 }
@@ -488,11 +603,12 @@ export async function moderateChatReport(reportId: string, moderatorId: string, 
   if (!report) throw new ChatServiceError(404, "Open report not found.");
   const now = new Date();
   const status = action === "REMOVE_MESSAGE" ? "ACTIONED" : "DISMISSED";
-  await reports.updateOne({ _id: reportId, status: "OPEN" }, { $set: { status, action, moderatorId, moderationNote: note.trim(), moderatedAt: now } });
+  const updated = await reports.updateOne({ _id: reportId, status: "OPEN" }, { $set: { status, action, moderatorId, moderationNote: note.trim(), moderatedAt: now } });
+  if (!updated.modifiedCount) throw new ChatServiceError(409, "This report was already reviewed by another moderator.");
   if (action === "REMOVE_MESSAGE") {
     await (await getCollection("Message")).updateOne({ _id: report.messageId }, { $set: { moderationStatus: "REMOVED", removedAt: now, removedBy: moderatorId } });
   }
-  return { id: reportId, status, action };
+  return { id: reportId, status, action, conversationId: String(report.conversationId), messageId: String(report.messageId) };
 }
 
 export async function getChatRoomForSocket(userId: string, conversationId: string) {
@@ -508,5 +624,13 @@ export async function markSocketMessageRead(userId: string, conversationId: stri
   const receipt = await markConversationRead(userId, conversationId, messageId);
   const memberUserIds = await getCurrentConversationMemberIds(conversationId);
   return { receipt, memberUserIds };
+}
+
+export async function markSocketMessageDelivered(conversationId: string, messageId: string, deliveredUserIds: string[]) {
+  if (!deliveredUserIds.length) return;
+  await (await getCollection("Message")).updateOne(
+    { _id: messageId, conversationId },
+    { $addToSet: { deliveredTo: { $each: deliveredUserIds } } }
+  );
 }
 

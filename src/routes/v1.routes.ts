@@ -6,6 +6,7 @@ import { validate } from "../middleware/validate";
 import { homeRecentActivities, analyticsImpact, analyticsSdgs, listNotifications, listEnvironmentalActivities, markNotificationsRead, getActivityById } from "../controllers/apiV1.controller";
 import { createActivity, myActivities } from "../controllers/activity.controller";
 import { dashboard, myCertificates, publicSummary, adminOverview, verifyCertificate } from "../controllers/platform.controller";
+import { getMyProfile, updateMyProfile } from "../controllers/user.controller";
 import { listMyEnvironmentalSubmissions, listEnvironmentalSubmissions, createEnvironmentalSubmission, reviewEnvironmentalSubmission, environmentalSummary } from "../controllers/environmental.controller";
 import authRoutes from "./auth.routes";
 import activityRoutes from "./activity.routes";
@@ -42,6 +43,14 @@ router.use("/projects", projects);
 router.use("/community/reports", reports);
 router.use("/reports", reports);
 router.use("/activities", activityRoutes);
+
+const users = Router();
+users.get("/me", auth, getMyProfile);
+users.patch("/me", auth, validate(z.object({
+	name: z.string().trim().min(2).max(100).optional(),
+	avatarUrl: z.string().trim().url().max(2000).optional().or(z.literal("")),
+}).refine((value) => Object.keys(value).length > 0, "At least one profile field is required.")), updateMyProfile);
+router.use("/users", users);
 
 const submissions = Router();
 submissions.get("/", auth, myActivities);

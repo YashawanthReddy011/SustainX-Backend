@@ -1,4 +1,4 @@
-import "dotenv/config";
+import "./loadEnv";
 import { v2 as cloudinary } from "cloudinary";
 
 const cloudName = process.env.CLOUDINARY_CLOUD_NAME;

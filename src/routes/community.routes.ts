@@ -14,11 +14,17 @@ challenges.post("/:id/join", auth, joinChallenge);
 challenges.post("/:id/withdraw", auth, withdrawChallenge);
 
 const projects = Router();
-const projectCategories = ["Environment", "Education", "Community", "Health", "Technology", "Agriculture", "Other"] as const;
+const projectCategories = ["Environment", "Education", "Community", "Health", "Technology", "Agriculture", "Water Conservation", "Other"] as const;
 const projectSdgNumbers = z.array(z.number().int().min(1).max(17)).min(1).max(17).refine((values) => new Set(values).size === values.length, "Choose unique SDGs.");
 const projectInput = z.object({
 	title: z.string().trim().min(3).max(150),
 	description: z.string().trim().min(10).max(5000),
+	problem: z.string().trim().min(10).max(5000),
+	objective: z.string().trim().min(3).max(500),
+	solution: z.string().trim().min(10).max(5000),
+	teamSize: z.number().int().min(1).max(500),
+	skillsRequired: z.array(z.string().trim().min(1).max(100)).min(1).max(30),
+	expectedImpact: z.string().trim().min(3).max(2000),
 	objectives: z.array(z.string().trim().min(3).max(500)).max(20).default([]),
 	category: z.enum(projectCategories),
 	sdgNumbers: projectSdgNumbers,

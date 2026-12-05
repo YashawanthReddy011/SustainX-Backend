@@ -3,6 +3,7 @@ import type { Request, Response } from "express";
 import { getCollection, getMongoClient, toApiDocument } from "../config/db";
 import { getApiPagination, setApiPaginationTotal } from "../middleware/apiV1";
 import { recordAdminAction } from "../services/adminAudit.service";
+import { awardPointsInTransaction, getRewardRules } from "../services/reward.service";
 
 type EnvironmentalType =
   | "TREE_PLANTATION"
@@ -282,6 +283,7 @@ export async function reviewEnvironmentalSubmission(req: Request, res: Response)
         reviewedBy: req.user!.id,
         reviewedAt: now,
       };
+      let pointsAwarded = 0;
       await submissions.updateOne(
         { _id: req.params.id, status: "PENDING" },
         { $set: { status, reviewNote: updated.reviewNote, reviewedBy: req.user!.id, reviewedAt: now } },
@@ -309,18 +311,25 @@ export async function reviewEnvironmentalSubmission(req: Request, res: Response)
           verifiedAt: now,
           createdAt: current.submittedAt,
         }, { session });
+        const rules = await getRewardRules(session);
+        const reward = await awardPointsInTransaction({
+          userId: String(current.userId), points: rules.ecoGuardVerification,
+          reason: `Verified EcoGuard activity: ${String(current.title ?? "Environmental activity")}`,
+          sourceType: "ECOGUARD_VERIFIED", sourceId: String(current._id), session,
+        });
+        pointsAwarded = reward.points;
       }
       await (await getCollection("Notification")).insertOne({
         _id: randomUUID(),
         userId: current.userId,
         title: status === "VERIFIED" ? "Environmental activity verified" : "Environmental activity not approved",
         message: status === "VERIFIED"
-          ? `${current.quantity} ${current.unit} for "${current.title}" were verified and added to EcoGuard impact totals.`
+          ? `${current.quantity} ${current.unit} for "${current.title}" were verified and added to EcoGuard impact totals. ${pointsAwarded ? `${pointsAwarded} impact points were awarded.` : ""}`.trim()
           : `Your submission "${current.title}" was not approved. Review the moderator's note and submit a corrected report if appropriate.`,
         read: false,
         createdAt: now,
       }, { session });
-      response = toApiDocument(updated) as Record<string, unknown>;
+      response = { ...toApiDocument(updated), pointsAwarded } as Record<string, unknown>;
     });
   } finally {
     await session.endSession();

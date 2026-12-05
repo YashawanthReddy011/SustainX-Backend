@@ -6,6 +6,7 @@ import {
 import { getCollection, toApiDocument } from "../config/db";
 import { recordAdminAction } from "../services/adminAudit.service";
 import { getApiPagination, setApiPaginationTotal } from "../middleware/apiV1";
+import { publishedProjectFilter } from "../services/impactMetrics.service";
 
 const categoryByGoal: Record<number, string> = {
 	1: "People", 2: "People", 3: "People", 4: "People", 5: "People",
@@ -97,22 +98,26 @@ export async function getSdg(
       });
   }
 
-  const [challenges, projects, activities] = await Promise.all([
-    (await getCollection("Challenge")).find({ sdgId: id, status: { $ne: "ARCHIVED" } }).sort({ createdAt: -1 }).limit(6).toArray(),
-    (await getCollection("Project")).find({ sdgId: id, status: { $ne: "ARCHIVED" } }).sort({ createdAt: -1 }).limit(6).toArray(),
+  const [challenges, projects, activities, ecoActivities, allActivities, ecoSubmissions, ecoVerifiedCount] = await Promise.all([
+    (await getCollection("Challenge")).find({ status: { $in: ["ACTIVE", "COMPLETED"] }, isDemo: { $ne: true }, deletedAt: { $exists: false }, $or: [{ sdgId: id }, { sdgNumbers: id }] }).sort({ createdAt: -1 }).limit(6).toArray(),
+    (await getCollection("Project")).find({ ...publishedProjectFilter(), $or: [{ sdgId: id }, { sdgNumbers: id }] }).sort({ createdAt: -1 }).limit(6).toArray(),
     (await getCollection("Activity")).find({ sdgId: id, status: "VERIFIED", isDemo: { $ne: true } }).sort({ reviewedAt: -1, createdAt: -1 }).limit(6).toArray(),
+    (await getCollection("environmentalActivities")).find({ sdgNumbers: id }).sort({ verifiedAt: -1 }).limit(6).toArray(),
+    (await getCollection("Activity")).find({ sdgId: id, isDemo: { $ne: true } }).toArray(),
+    (await getCollection("activitySubmissions")).countDocuments({ sdgNumbers: id }),
+    (await getCollection("environmentalActivities")).countDocuments({ sdgNumbers: id }),
   ]);
-  const allActivities = await (await getCollection("Activity")).find({ sdgId: id, isDemo: { $ne: true } }).toArray();
-  const completed = allActivities.filter((item) => item.status === "VERIFIED").length;
+  const completed = allActivities.filter((item) => item.status === "VERIFIED").length + ecoVerifiedCount;
+  const totalActions = allActivities.length + ecoSubmissions;
   res.json({
     ...sdgToApi(sdg),
     isActive: sdg.isActive !== false,
-    progress: allActivities.length ? Math.round((completed / allActivities.length) * 100) : 0,
+    progress: totalActions ? Math.min(100, Math.round((completed / totalActions) * 100)) : 0,
     completedActions: completed,
-    totalActions: allActivities.length,
+    totalActions,
     relatedChallenges: challenges.map(toApiDocument),
     relatedProjects: projects.map(toApiDocument),
-    relatedActivities: activities.map(toApiDocument),
+    relatedActivities: [...activities, ...ecoActivities].map(toApiDocument),
   });
 }
 

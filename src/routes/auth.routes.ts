@@ -20,6 +20,12 @@ const emailSchema = z.string().trim().email().max(254);
 const emailRateLimitIdentity = (req: Request) =>
   typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
 const passwordSchema = z.string().min(12).max(128);
+const studentProfileSchema = z.object({
+  collegeName: z.string().trim().min(2).max(150),
+  department: z.string().trim().min(2).max(100),
+  semester: z.number().int().min(1).max(12),
+  studentId: z.string().trim().min(2).max(100),
+});
 const returnPathSchema = z.string().max(2048).refine((value) => {
   if (!value.startsWith("/") || value.startsWith("//")) return false;
   try {
@@ -32,7 +38,17 @@ const returnPathSchema = z.string().max(2048).refine((value) => {
 router.post(
   "/register",
   authRateLimit(5, 15 * 60 * 1000),
-  validate(z.object({ name: z.string().trim().min(2).max(100), email: emailSchema, password: passwordSchema })),
+  validate(z.object({
+    name: z.string().trim().min(2).max(100),
+    email: emailSchema,
+    password: passwordSchema,
+    accountType: z.enum(["STUDENT", "COMMUNITY"]).optional(),
+    studentProfile: studentProfileSchema.optional(),
+  }).superRefine((data, context) => {
+    if (data.accountType === "STUDENT" && !data.studentProfile) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["studentProfile"], message: "Student registration requires college, department, semester, and student ID." });
+    }
+  })),
   register
 );
 router.post(
@@ -41,7 +57,7 @@ router.post(
   validate(z.object({
     email: emailSchema,
     password: z.string().min(1).max(128),
-    portal: z.enum(["STUDENT", "DASHBOARD", "ADMIN"]).optional(),
+    portal: z.enum(["STUDENT", "COMMUNITY", "ADMIN"]),
     accessKey: z.string().max(200).optional(),
   })),
   login
@@ -56,6 +72,6 @@ router.post(
   resetPassword
 );
 router.get("/me", auth, me);
-router.post("/logout", auth, logout);
+router.post("/logout", logout);
 
 export default router;

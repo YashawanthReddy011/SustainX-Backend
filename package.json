@@ -2,9 +2,10 @@
   "name": "sustainx-backend",
   "private": true,
   "scripts": {
-    "dev": "tsx watch src/server.ts",
+    "dev": "node --require ./scripts/tsx-userinfo-shim.cjs ./node_modules/tsx/dist/cli.mjs watch src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
+    "bootstrap:admin": "tsx src/scripts/bootstrap-admin.ts",
     "seed": "tsx src/scripts/seed.ts",
     "seed:sdgs": "npm run build && node dist/scripts/seed-sdgs.js"
   },

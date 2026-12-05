@@ -8,6 +8,23 @@ type ApiEnvelope<T = unknown> = {
 	meta?: { page: number; limit: number; total: number; totalPages: number };
 };
 
+function firstValidationMessage(error: unknown) {
+	if (typeof error !== "object" || error === null) return undefined;
+	const details = error as { formErrors?: unknown; fieldErrors?: unknown };
+	if (Array.isArray(details.formErrors)) {
+		const message = details.formErrors.find((item) => typeof item === "string");
+		if (typeof message === "string") return message;
+	}
+	if (typeof details.fieldErrors === "object" && details.fieldErrors !== null) {
+		for (const [field, messages] of Object.entries(details.fieldErrors)) {
+			if (!Array.isArray(messages)) continue;
+			const message = messages.find((item) => typeof item === "string");
+			if (typeof message === "string") return `${field}: ${message}`;
+		}
+	}
+	return undefined;
+}
+
 export function getApiPagination(req: Request) {
 	const enabled = req.originalUrl.startsWith("/api/v1/") || req.originalUrl === "/api/v1";
 	const page = Number(req.query.page) || 1;
@@ -39,7 +56,7 @@ export function apiV1Response(req: Request, res: Response, next: NextFunction) {
 			const originalError = payload.error;
 			const response: ApiEnvelope = {
 				success: false,
-				error: typeof originalError === "string" ? originalError : "Request failed.",
+				error: typeof originalError === "string" ? originalError : firstValidationMessage(originalError) ?? "Request failed.",
 				...(originalError !== undefined && typeof originalError !== "string" ? { details: originalError } : {}),
 			};
 			return sendJson(response);

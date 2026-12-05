@@ -1,6 +1,7 @@
 import { NextFunction, Request, Response } from "express";
 import { getCollection } from "../config/db";
 import { verifyToken } from "../utils/jwt";
+import { clearSessionCookie, readSessionCookie } from "../utils/sessionCookie";
 import type { Role } from "../types";
 
 declare global {
@@ -30,30 +31,38 @@ export async function resolveTokenUser(token: string) {
   if (!user || user.status !== "ACTIVE" || user.emailVerified !== true) return null;
   if (Number(user.tokenVersion ?? 0) !== payload.version) return null;
   if (!["STUDENT", "COMMUNITY", "ADMIN"].includes(user.role)) return null;
-
   return {
     user: { id: String(user._id), role: user.role as Role },
     token: { id: payload.jti, expiresAt: new Date(payload.exp * 1000) },
   };
 }
 
-export async function auth(req: Request, res: Response, next: NextFunction) {
+export function getRequestToken(req: Request) {
   const header = req.headers.authorization;
-  if (!header?.startsWith("Bearer ")) {
+  if (header?.startsWith("Bearer ")) return header.slice(7);
+  return readSessionCookie(req);
+}
+
+export async function auth(req: Request, res: Response, next: NextFunction) {
+  const token = getRequestToken(req);
+  if (!token) {
     return res.status(401).json({ error: "Authentication required" });
   }
 
-  const resolved = await resolveTokenUser(header.slice(7));
-  if (!resolved) return res.status(401).json({ error: "Invalid, expired, or revoked token" });
+  const resolved = await resolveTokenUser(token);
+  if (!resolved) {
+    if (readSessionCookie(req)) clearSessionCookie(res);
+    return res.status(401).json({ error: "Invalid, expired, or revoked token" });
+  }
   req.user = resolved.user;
   req.authToken = resolved.token;
   return next();
 }
 
 export async function optionalAuth(req: Request, _res: Response, next: NextFunction) {
-  const header = req.headers.authorization;
-  if (header?.startsWith("Bearer ")) {
-    const resolved = await resolveTokenUser(header.slice(7));
+  const token = getRequestToken(req);
+  if (token) {
+    const resolved = await resolveTokenUser(token);
     if (resolved) {
       req.user = resolved.user;
       req.authToken = resolved.token;

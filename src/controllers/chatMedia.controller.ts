@@ -8,6 +8,7 @@ import { getCollection } from "../config/db";
 import { cloudinary, isCloudinaryConfigured } from "../config/cloudinary";
 import { assertConversationMember, ChatServiceError } from "../services/chat.service";
 import { createChatAttachmentUrl } from "../utils/chatAttachment";
+import { logger } from "../utils/logger";
 
 const allowedMimeTypes = new Set([
 	"image/jpeg", "image/png", "image/webp", "image/gif",
@@ -59,6 +60,28 @@ function extensionMatches(fileName: string, mimeType: string) {
 	return expected[mimeType]?.includes(extension) ?? false;
 }
 
+function safeCloudinaryErrorDetails(error: unknown) {
+	const outer = typeof error === "object" && error !== null ? error as Record<string, unknown> : {};
+	const provider = typeof outer.error === "object" && outer.error !== null
+		? outer.error as Record<string, unknown>
+		: outer;
+	const safeMessage = (value: unknown) => typeof value === "string"
+		? value.replace(/(api[_ -]?key|api[_ -]?secret|authorization)(\s*[:=]\s*)\S+/gi, "$1$2[redacted]").slice(0, 240)
+		: undefined;
+	const causes = Array.isArray(outer.errors)
+		? outer.errors.slice(0, 5).map((cause) => {
+			const item = typeof cause === "object" && cause !== null ? cause as Record<string, unknown> : {};
+			return { name: typeof item.name === "string" ? item.name : undefined, code: typeof item.code === "string" ? item.code : undefined, message: safeMessage(item.message) };
+		})
+		: undefined;
+	return {
+		providerErrorName: typeof outer.name === "string" ? outer.name : undefined,
+		providerHttpCode: typeof provider.http_code === "number" ? provider.http_code : undefined,
+		providerMessage: safeMessage(provider.message) ?? (typeof error === "string" ? safeMessage(error) : undefined),
+		providerCauses: causes,
+	};
+}
+
 function uploadToCloudinary(buffer: Buffer, fileName: string, image: boolean): Promise<UploadApiResponse> {
 	return new Promise((resolve, reject) => {
 		const extension = path.extname(fileName).toLowerCase();
@@ -93,23 +116,31 @@ export async function uploadChatAttachment(req: Request, res: Response, next: Ne
 	if (!extensionMatches(safeName, req.file.mimetype) || !matchesFileSignature(req.file.buffer, req.file.mimetype)) {
 		return res.status(400).json({ error: "The file type or extension does not match the uploaded content." });
 	}
-	let uploaded: UploadApiResponse | undefined;
+	let uploaded: UploadApiResponse;
+	const isImage = req.file.mimetype.startsWith("image/");
 	try {
-		const isImage = req.file.mimetype.startsWith("image/");
 		uploaded = await uploadToCloudinary(req.file.buffer, safeName, isImage);
-		const resourceType = isImage ? "image" : "raw";
-		const format = uploaded.format || path.extname(safeName).slice(1).toLowerCase();
-		const record = {
-			_id: randomUUID(), userId: req.user!.id, conversationId, category: "CHAT_ATTACHMENT",
-			url: createChatAttachmentUrl(uploaded.public_id, format, resourceType), publicId: uploaded.public_id,
-			resourceType, format, fileName: safeName, mimeType: req.file.mimetype, size: req.file.size, createdAt: new Date(),
-		};
+	} catch (error) {
+		logger.error("Cloudinary chat attachment upload failed.", {
+			requestId: req.requestId,
+			conversationId,
+			...safeCloudinaryErrorDetails(error),
+		});
+		return res.status(502).json({ error: "Chat file storage is unavailable. Try again later or send a message without the attachment." });
+	}
+
+	const resourceType = isImage ? "image" : "raw";
+	const format = uploaded.format || path.extname(safeName).slice(1).toLowerCase();
+	const record = {
+		_id: randomUUID(), userId: req.user!.id, conversationId, category: "CHAT_ATTACHMENT",
+		url: createChatAttachmentUrl(uploaded.public_id, format, resourceType), publicId: uploaded.public_id,
+		resourceType, format, fileName: safeName, mimeType: req.file.mimetype, size: req.file.size, createdAt: new Date(),
+	};
+	try {
 		await (await getCollection("Media")).insertOne(record);
 		return res.status(201).json({ attachment: { id: record._id, url: record.url, fileName: record.fileName, mimeType: record.mimeType, size: record.size } });
 	} catch (error) {
-		if (uploaded) {
-			try { await cloudinary.uploader.destroy(uploaded.public_id, { resource_type: req.file.mimetype.startsWith("image/") ? "image" : "raw", type: "authenticated" }); } catch { /* Keep the database or upload error. */ }
-		}
+		try { await cloudinary.uploader.destroy(uploaded.public_id, { resource_type: resourceType, type: "authenticated" }); } catch { /* Keep the database or URL generation error. */ }
 		return next(error);
 	}
 }

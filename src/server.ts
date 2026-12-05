@@ -1,4 +1,4 @@
-import "dotenv/config";
+import "./config/loadEnv";
 
 import cors from "cors";
 import express from "express";
@@ -12,7 +12,9 @@ import { ensureAuthIndexes, resolveTokenUser } from "./middleware/auth";
 import { ChatServiceError, consumeChatMessageRateLimit, ensureChatIndexes, getChatPresenceRecipientIds, getChatRoomForSocket, markSocketMessageDelivered, markSocketMessageRead, sendConversationMessage } from "./services/chat.service";
 import { ensureAdminAuditIndex } from "./services/adminAudit.service";
 import { ensureDatabaseIndexes } from "./services/databaseIndexes.service";
+import { ensureRewardIndexes } from "./services/reward.service";
 import { markKnownDemoFixtures } from "./services/demoFixtures.service";
+import { ensureOfficialSdgs } from "./services/sdgBootstrap.service";
 
 import activityRoutes from "./routes/activity.routes";
 import authRoutes from "./routes/auth.routes";
@@ -28,9 +30,13 @@ import { errorHandler } from "./middleware/error";
 import { closeMongoDB, connectToMongoDB } from "./config/db";
 import { requestContext } from "./middleware/requestContext";
 import { logger } from "./utils/logger";
+import { readCookie, readSessionCookie, SESSION_COOKIE_NAME } from "./utils/sessionCookie";
 
 const app = express();
 app.set("trust proxy", env.trustProxyHops);
+app.locals.databaseReady = false;
+let stopping = false;
+let databaseRetryTimer: NodeJS.Timeout | undefined;
 
 function logChatSocketFailure(event: string, userId: string, error: unknown) {
   if (error instanceof ChatServiceError && error.status < 500) return;
@@ -54,9 +60,12 @@ const isDevelopmentLanOrigin = (origin: string): boolean => {
   }
 };
 
-const corsOrigin = (origin: string | undefined, callback: (error: Error | null, allow?: boolean) => void) => {
-  const allowed = !origin || origin === env.clientUrl || origin === env.adminUrl ||
+const isAllowedOrigin = (origin: string | undefined) =>
+  !origin || origin === env.clientUrl || origin === env.adminUrl ||
     (env.nodeEnv === "development" && isDevelopmentLanOrigin(origin));
+
+const corsOrigin = (origin: string | undefined, callback: (error: Error | null, allow?: boolean) => void) => {
+  const allowed = isAllowedOrigin(origin);
   callback(null, allowed);
 };
 
@@ -70,13 +79,25 @@ app.use(
 );
 app.use(express.json({ limit: "2mb" }));
 
-app.get("/api/health", async (_req, res) => {
-	try {
-		await connectToMongoDB();
-		res.json({ ok: true, name: "SustainX API", database: "ready" });
-	} catch {
-		res.status(503).json({ ok: false, name: "SustainX API", database: "unavailable" });
-	}
+app.use((req, res, next) => {
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
+  const origin = req.header("origin");
+  const trustedOrigin = origin === env.clientUrl || origin === env.adminUrl ||
+    (env.nodeEnv === "development" && origin !== undefined && isDevelopmentLanOrigin(origin));
+  if (origin && !trustedOrigin) return res.status(403).json({ error: "Request origin is not allowed." });
+  if (readSessionCookie(req) && !origin) return res.status(403).json({ error: "An origin header is required for session requests." });
+  return next();
+});
+
+app.get("/api/health", (_req, res) => {
+	if (!app.locals.databaseReady) return res.status(503).json({ ok: false, name: "SustainX API", database: "unavailable" });
+	return res.json({ ok: true, name: "SustainX API", database: "ready" });
+});
+
+app.use("/api", (req, res, next) => {
+	const canClearSession = req.method === "POST" && ["/auth/logout", "/v1/auth/logout"].includes(req.path);
+	if (!app.locals.databaseReady && !canClearSession) return res.status(503).json({ error: "The API database is not ready. Try again shortly." });
+	return next();
 });
 
 app.use("/api/v1", apiV1Routes);
@@ -94,13 +115,6 @@ app.use("/api", platformRoutes);
 app.use(errorHandler);
 
 async function start() {
-  await connectToMongoDB();
-  await ensureAuthIndexes();
-  await ensureChatIndexes();
-  await ensureAdminAuditIndex();
-  await ensureEnvironmentalIndexes();
-  await ensureDatabaseIndexes();
-  await markKnownDemoFixtures();
   const httpServer = http.createServer(app);
   const io = new SocketServer(httpServer, {
     cors: { origin: corsOrigin, credentials: true },
@@ -109,7 +123,14 @@ async function start() {
 
   io.use((socket, next) => {
     void (async () => {
-      const token = socket.handshake.auth?.token;
+      const origin = socket.handshake.headers.origin;
+      if (!isAllowedOrigin(origin)) throw new Error("Disallowed chat socket origin");
+      const authToken = socket.handshake.auth?.token;
+      const cookieToken = readCookie(socket.handshake.headers.cookie, SESSION_COOKIE_NAME);
+      if (cookieToken && !origin) throw new Error("Missing chat socket origin");
+      const token = typeof authToken === "string" && authToken
+        ? authToken
+        : cookieToken;
       if (typeof token !== "string" || !token) throw new Error("Missing token");
       const resolved = await resolveTokenUser(token);
       if (!resolved) throw new Error("Unauthorized");
@@ -291,11 +312,74 @@ async function start() {
     });
   });
 
-  const server = httpServer.listen(env.port, () => {
-    logger.info("SustainX API listening", { port: env.port, environment: env.nodeEnv });
-  });
+  const server = httpServer;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: NodeJS.ErrnoException) => {
+        server.off("listening", onListening);
+        reject(error);
+      };
+      const onListening = () => {
+        server.off("error", onError);
+        resolve();
+      };
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen(env.port);
+    });
+  } catch (error) {
+    const errorCode = typeof error === "object" && error !== null && "code" in error
+      ? String((error as { code?: unknown }).code ?? "UNKNOWN")
+      : "UNKNOWN";
+    if (errorCode === "EADDRINUSE") {
+      logger.error("SustainX API could not start because its configured port is already in use.", {
+        port: env.port,
+        errorCode,
+        hint: "Stop the existing API process or set PORT to a free port.",
+      });
+    } else {
+      logger.error("SustainX API failed to bind its HTTP port.", { port: env.port, errorCode });
+    }
+    process.exit(1);
+  }
+  logger.info("SustainX API listening", { port: env.port, environment: env.nodeEnv });
+
+  const initializeDatabase = async () => {
+    if (stopping) return;
+    try {
+      await connectToMongoDB();
+      await ensureOfficialSdgs();
+      await ensureAuthIndexes();
+      await ensureChatIndexes();
+      await ensureAdminAuditIndex();
+      await ensureEnvironmentalIndexes();
+      await ensureDatabaseIndexes();
+      await ensureRewardIndexes();
+      await markKnownDemoFixtures();
+      app.locals.databaseReady = true;
+      logger.info("SustainX database initialization complete");
+    } catch (error) {
+      app.locals.databaseReady = false;
+      const fields: Record<string, unknown> = {};
+      if (error instanceof Error) {
+        fields.errorName = error.name;
+        fields.errorMessage = error.message
+          .replace(/mongodb(?:\+srv)?:\/\/\S+/gi, "[redacted MongoDB URI]")
+          .slice(0, 1000);
+      }
+      if (typeof error === "object" && error !== null && "code" in error) fields.errorCode = (error as { code?: unknown }).code;
+      logger.error("SustainX database initialization failed; retrying.", fields);
+      if (!stopping) {
+        databaseRetryTimer = setTimeout(() => { void initializeDatabase(); }, 10000);
+        databaseRetryTimer.unref();
+      }
+    }
+  };
+  void initializeDatabase();
 
   const shutdown = () => {
+    stopping = true;
+    if (databaseRetryTimer) clearTimeout(databaseRetryTimer);
     server.close(async () => {
       await closeMongoDB();
       process.exit(0);

@@ -4,6 +4,7 @@ import type { UploadApiResponse } from "cloudinary";
 import { getCollection, toApiDocument } from "../config/db";
 import { randomUUID } from "node:crypto";
 import { cloudinary, isCloudinaryConfigured } from "../config/cloudinary";
+import { logger } from "../utils/logger";
 
 function detectImageMimeType(buffer: Buffer) {
 	if (buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
@@ -54,31 +55,40 @@ export async function uploadMedia(
 		return res.status(400).json({ error: "The uploaded file is not a valid JPEG, PNG, WebP, or GIF image." });
 	}
 
-	let uploaded: UploadApiResponse | undefined;
+	let uploaded: UploadApiResponse;
 	try {
 		uploaded = await uploadImage(req.file.buffer);
-		const document = {
-			_id: randomUUID(),
-			userId: req.user!.id,
-			url: uploaded.secure_url,
-			publicId: uploaded.public_id,
-			fileName: req.file.originalname,
-			mimeType: actualMimeType,
-			createdAt: new Date(),
-		};
+	} catch (error) {
+		logger.error("Cloudinary image upload failed.", {
+			requestId: req.requestId,
+			...logger.formatError(error),
+		});
+		return res.status(502).json({
+			error: "Image storage is unavailable. Remove the optional cover image and submit again, or try later.",
+		});
+	}
+
+	const document = {
+		_id: randomUUID(),
+		userId: req.user!.id,
+		url: uploaded.secure_url,
+		publicId: uploaded.public_id,
+		fileName: req.file.originalname,
+		mimeType: actualMimeType,
+		createdAt: new Date(),
+	};
+	try {
 		await (await getCollection("Media")).insertOne(document);
 		const media = toApiDocument(document);
 
 		return res.status(201).json({ media });
 	} catch (error) {
-		if (uploaded) {
-			try {
-				await cloudinary.uploader.destroy(uploaded.public_id, {
-					resource_type: "image",
-				});
-			} catch {
-				// Keep the original upload error as the response cause.
-			}
+		try {
+			await cloudinary.uploader.destroy(uploaded.public_id, {
+				resource_type: "image",
+			});
+		} catch {
+			// Keep the original metadata error as the response cause.
 		}
 
 		return next(error);

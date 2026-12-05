@@ -2,13 +2,17 @@ import type { NextFunction, Request, Response } from "express";
 import { createHash } from "node:crypto";
 import { getCollection } from "../config/db";
 
-export function authRateLimit(maxAttempts: number, windowMs: number, identity?: (req: Request) => string) {
+export function authRateLimit(
+	maxAttempts: number,
+	windowMs: number,
+	identity?: (req: Request) => string | Promise<string>
+) {
 	return async (req: Request, res: Response, next: NextFunction) => {
 		const now = new Date();
 		const resetAt = new Date(now.getTime() + windowMs);
 		const clientAddress = req.ip || req.socket.remoteAddress || "unknown";
+		const identityValue = (await identity?.(req) || "").trim().toLowerCase();
 		const scope = `${req.baseUrl}${req.path}`;
-		const identityValue = identity?.(req).trim().toLowerCase() || "";
 		const identityKey = identityValue
 			? `:${createHash("sha256").update(identityValue).digest("hex")}`
 			: "";

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { getCollection, getMongoClient, toApiDocument } from "../config/db";
-import { calculatePoints } from "../utils/points";
+import { activityRewardPoints, awardPointsInTransaction, getRewardRules } from "./reward.service";
 
 export async function verifyActivity(
   activityId: string,
@@ -17,7 +17,6 @@ export async function verifyActivity(
     return activity;
   }
 
-  const points = calculatePoints(activity.quantity);
   const client = await getMongoClient();
   const session = client.startSession();
   let result: Record<string, any> | null = null;
@@ -32,6 +31,8 @@ export async function verifyActivity(
       }
 
       const now = new Date();
+      const rules = await getRewardRules(session);
+      const points = activityRewardPoints(Number(current.quantity ?? 1), rules);
       const update = await activities.updateOne(
         { _id: activityId, status: { $ne: "VERIFIED" } },
         { $set: { status: "VERIFIED", points, reviewedAt: now, reviewNote: reviewNote ?? null } },
@@ -43,23 +44,31 @@ export async function verifyActivity(
         return;
       }
 
-      const userUpdate = await (await getCollection("User")).updateOne(
-        { _id: activity.userId },
-        { $inc: { impactPoints: points } },
-        { session }
-      );
-      if (userUpdate.matchedCount === 0) throw new Error("Activity user not found");
+      await awardPointsInTransaction({
+        userId: String(current.userId), points, reason: `Verified activity: ${String(current.title ?? "Environmental action")}`,
+        sourceType: "ACTIVITY_VERIFIED", sourceId: String(current._id), session,
+      });
 
       if (current.challengeId) {
 				const challenge = await (await getCollection("Challenge")).findOne({ _id: current.challengeId }, { session });
 				const verifiedSubmissions = await activities.countDocuments({ userId: current.userId, challengeId: current.challengeId, status: "VERIFIED", isDemo: { $ne: true } }, { session });
 				const requiredSubmissions = Math.max(1, Number(challenge?.requiredSubmissions ?? 1));
 				const progress = Math.min(100, Math.round((verifiedSubmissions / requiredSubmissions) * 100));
-				await (await getCollection("ChallengeParticipation")).updateOne(
+				const participations = await getCollection("ChallengeParticipation");
+				const participation = await participations.findOne({ challengeId: current.challengeId, userId: current.userId }, { session });
+				await participations.updateOne(
 					{ challengeId: current.challengeId, userId: current.userId },
 					{ $set: { status: progress >= 100 ? "COMPLETED" : "IN_PROGRESS", progress, updatedAt: now, ...(progress >= 100 ? { completedAt: now } : {}) } },
 					{ session },
 				);
+				if (progress >= 100 && participation?.status !== "COMPLETED") {
+					const challengePoints = Number(challenge?.points);
+					await awardPointsInTransaction({
+						userId: String(current.userId), points: Number.isFinite(challengePoints) && challengePoints > 0 ? challengePoints : rules.challengeCompletion,
+						reason: `Completed challenge: ${String(challenge?.title ?? current.challengeId)}`,
+						sourceType: "CHALLENGE_COMPLETED", sourceId: String(current.challengeId), session,
+					});
+				}
 			}
 
       const certificates = await getCollection("Certificate");

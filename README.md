@@ -23,23 +23,27 @@ The public app runs on port 3000 and the admin console on port 3001. Seed record
 
 Set `DATABASE_URL` in `backend/.env` to your MongoDB connection string first. The API connects to MongoDB at startup and runs on `http://localhost:5000` by default.
 
+The HTTP server binds immediately and reports database readiness through `GET /api/health`. While MongoDB initialization is pending or unavailable, database-backed API routes return HTTP 503 and the server retries initialization. If readiness stays unavailable, check the backend process logs for `SustainX database initialization failed`. Verify that `DATABASE_URL` is set in the backend process and that its runtime can reach the MongoDB host. For Atlas, check the project's Network Access list for the runtime's public egress IP and make sure its firewall, VPN, or network allows outbound TCP on port 27017. After correcting the connection issue, verify `GET /api/health`; the API retries initialization every 10 seconds. For Atlas, see [connection troubleshooting](https://www.mongodb.com/docs/atlas/troubleshoot-connection/) and [driver connection requirements](https://www.mongodb.com/docs/atlas/driver-connection/).
+
 Authentication is configured in the same file. Set a private `DEMO_ACCOUNT_PASSWORD` with at least 12 characters before seeding. `npm run seed` uses it for the three local demo accounts and upgrades older demo records that do not have password hashes yet. Do not use demo accounts in production.
 
-New public registrations are student accounts and remain locked until their email is verified. In development, verification links and password reset codes are printed in the backend terminal. In production, configure either `AUTH_EMAIL_API_KEY` and `AUTH_EMAIL_FROM` for Resend or `SMTP_USER` and `SMTP_PASS` for SMTP, and set `JWT_SECRET` to a random value of at least 32 characters. The frontend origin for verification links is `CLIENT_URL`.
+New public registrations create active student accounts immediately; the current registration flow does not require email verification. The verification and password recovery endpoints remain for older accounts and recovery workflows. In production, configure either `AUTH_EMAIL_API_KEY` and `AUTH_EMAIL_FROM` for Resend or `SMTP_USER` and `SMTP_PASS` for SMTP, and set `JWT_SECRET` to a random value of at least 32 characters. The frontend origin for recovery links is `CLIENT_URL`.
 
-Passwords are hashed with bcrypt. Access tokens expire after two hours, logout revokes the current token, password resets revoke all existing sessions, and protected API requests load the user's current role and status from MongoDB. Login and recovery routes have per-process IP rate limits; use a shared rate-limit store if deploying multiple API instances.
+Passwords are hashed with bcrypt. Browser sessions use two-hour HttpOnly cookies; production cookies are Secure and use SameSite=None for the separately hosted app origins. State-changing cookie requests must come from `CLIENT_URL` or `ADMIN_URL`. The API still accepts bearer tokens for non-browser clients. Logout revokes the current session, password resets revoke all sessions, and protected requests load the user's current role and status from MongoDB. Admin sign-in requires the email, password, and backend-configured admin access key. Login and recovery throttles use MongoDB-backed counters. Chat message throttling remains process-local, so use shared chat rate limits and Socket.IO infrastructure before scaling to multiple API instances.
 
-Run `npm run seed` after configuring the database. The idempotent seed stores the 17 SDGs, sample challenges/projects/community reports, and these local demo accounts:
+For local demos only, set `DEMO_ACCOUNT_PASSWORD` and run `npm run seed`. It creates the sample challenges/projects/community reports and these demo accounts:
 
 - `student@sustainx.local` (student)
 - `community@sustainx.local` (community)
 - `admin@sustainx.local` (administrator)
 
-To load the 17 Sustainable Development Goals into the `Sdg` collection, run:
+The API inserts any missing official SDG records at startup without overwriting administrator edits. To backfill an existing incomplete SDG catalog without adding sample users or activities, run the SDG-only idempotent command:
 
 ```bash
-npm run seed
+npm run seed:sdgs
 ```
+
+`npm run seed` also creates demo accounts and sample projects/challenges/reports. Do not run it against a production database.
 
 ## Routes
 
@@ -65,7 +69,7 @@ Collection routes accept pagination and relevant filters such as `status`, `sdgI
 
 - `GET /api/health`
 - `POST /api/auth/register` with `{ "name": "...", "email": "...", "password": "..." }`
-- `POST /api/auth/login` with `{ "email": "...", "password": "...", "portal": "STUDENT|DASHBOARD|ADMIN", "accessKey": "..." }`; access keys are required for Dashboard and Admin portals.
+- `POST /api/auth/login` with `{ "email": "...", "password": "...", "portal": "STUDENT|COMMUNITY|ADMIN", "accessKey": "..." }`; `accessKey` is required only for Admin.
 - `POST /api/auth/verify-email`, `/api/auth/resend-verification`
 - `POST /api/auth/forgot-password` sends a 6-digit reset code; `POST /api/auth/reset-password` accepts `{ "email": "...", "code": "123456", "password": "..." }`
 - `POST /api/auth/logout` and `GET /api/auth/me` (signed in)
@@ -81,8 +85,25 @@ Collection routes accept pagination and relevant filters such as `status`, `sdgI
 - `GET /api/reports`, `POST /api/reports`, `PATCH /api/reports/:id/status` (administrator)
 - `GET /api/activities/mine`, `POST /api/activities`
 - `GET /api/admin/overview`, `/api/admin/activities`, `/api/admin/users` (administrator)
+- `POST /api/admin/users`, `PATCH /api/admin/users/:id` (administrator; create, role changes and account suspension/reactivation)
 - `PATCH /api/admin/activities/:id/review`, `POST /api/admin/users` (administrator)
 - `GET /api/certificates/mine`, `GET /api/certificates/verify/:id`
+- `GET|PATCH /api/users/me` (signed in; profile name/avatar)
+- `GET /api/points/mine`, `GET /api/badges`, `GET /api/badges/mine`
+- `GET|PATCH /api/admin/rewards`, `GET /api/admin/points/transactions` (administrator)
+
+## Database verification scripts
+
+The Python utilities use the same `DATABASE_URL` and optional `MONGODB_DATABASE` as the API. They read actual stored records and never add sample data. Install Python 3.11+ and run from `backend/`:
+
+```powershell
+py -m pip install -r scripts/requirements.txt
+py scripts/verify_database.py
+py scripts/validate_data.py
+py scripts/generate_database_report.py
+```
+
+`verify_database.py` checks connectivity, required collections, record counts, field types, required values, duplicates, enums and references. `generate_database_report.py` writes `database-verification-report.md`; pass `--output` to choose a different path. The verifier is read-only. Python and a reachable MongoDB are required.
 
 ### Community chat
 
@@ -97,6 +118,6 @@ The community chat is a Socket.IO feature served by the same API process. Authen
 - `POST /api/chat/messages/:messageId/report`, `GET /api/chat/notifications/unread-count`
 - `GET /api/chat/admin/reports`, `PATCH /api/chat/admin/reports/:reportId` (administrator)
 
-The Socket.IO handshake uses the same signed bearer token as the REST API. A connection gets a user room after token and account validation; it can enter a conversation room only after membership checks. Sending requires current membership and a joined room, and is limited to 30 messages per user per minute per API process. Message history is paginated and membership is rechecked before each read or send. Notifications are stored with each message and marked read with the conversation.
+The Socket.IO handshake uses the same HttpOnly session cookie as the REST API, with bearer-token support for non-browser clients. Browser socket origins are checked against the configured app origins. A connection gets a user room after token and account validation; it can enter a conversation room only after membership checks. Sending requires current membership and a joined room, and is limited to 30 messages per user per minute per API process. Message history is paginated and membership is rechecked before each read or send. Notifications are stored with each message and marked read with the conversation.
 
 MongoDB stores `Conversation`, `ConversationMember`, `Message`, `Notification`, `UserBlock`, and `MessageReport` records with indexes created at API startup. Image attachments must first be uploaded through authenticated `POST /api/media` (JPEG, PNG, WebP, or GIF, up to 5 MB); chat accepts only URLs present in the sender's media records. Configure `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` in the ignored `backend/.env` file for uploads; keep the API secret server-side. Administrators can dismiss reports or remove a reported message from future history and search results.

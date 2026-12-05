@@ -1,5 +1,12 @@
 export type Role = "STUDENT" | "COMMUNITY" | "ADMIN";
 
+export interface StudentProfile {
+  collegeName: string;
+  department: string;
+  semester: number;
+  studentId: string;
+}
+
 export interface User {
   id: string;
   name: string;

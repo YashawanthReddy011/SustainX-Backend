@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { Request, Response } from "express";
-import { getCollection, toApiDocument } from "../config/db";
+import { getCollection, getMongoClient, toApiDocument } from "../config/db";
 import { getApiPagination } from "../middleware/apiV1";
 import { recordAdminAction } from "../services/adminAudit.service";
+import { awardPointsInTransaction, getRewardRules } from "../services/reward.service";
 
 export const COMMUNITY_REPORT_CATEGORIES = [
 	"Waste Management", "Water & Sanitation", "Roads & Infrastructure", "Public Safety",
@@ -160,11 +161,29 @@ export async function updateReportStatus(req: Request, res: Response) {
 		...(req.body.resolutionEvidenceUrl !== undefined ? { resolutionEvidenceUrl: req.body.resolutionEvidenceUrl } : {}),
 		...(statusChanged ? { statusHistory: [...(Array.isArray(report.statusHistory) ? report.statusHistory : []), { status, changedBy: req.user!.id, changedByName: moderator?.name ?? "Moderator", note, createdAt: changedAt }] } : {}),
 	};
-	const result = await reports.updateOne({ _id: req.params.id, status: report.status }, { $set: set });
-	if (!result.matchedCount) return res.status(409).json({ error: "This report changed during review. Reload and try again." });
+	let pointsAwarded = 0;
+	const session = (await getMongoClient()).startSession();
+	let changed = false;
+	try {
+		await session.withTransaction(async () => {
+			const result = await reports.updateOne({ _id: req.params.id, status: report.status }, { $set: set }, { session });
+			if (!result.matchedCount) return;
+			changed = true;
+			if (statusChanged && status === "RESOLVED" && report.createdBy) {
+				const rules = await getRewardRules(session);
+				const reward = await awardPointsInTransaction({
+					userId: String(report.createdBy), points: rules.communityReportResolved,
+					reason: `Community report resolved: ${String(report.title ?? "Community report")}`,
+					sourceType: "COMMUNITY_REPORT_RESOLVED", sourceId: String(report._id), session,
+				});
+				pointsAwarded = reward.points;
+			}
+		});
+	} finally { await session.endSession(); }
+	if (!changed) return res.status(409).json({ error: "This report changed during review. Reload and try again." });
 	if (report.createdBy && statusChanged) await (await getCollection("Notification")).insertOne({ _id: randomUUID(), userId: report.createdBy, title: "Report " + status.toLowerCase().replaceAll("_", " "), message: note || ("Your report \"" + report.title + "\" status changed to " + status.toLowerCase().replaceAll("_", " ") + "."), createdAt: changedAt, read: false });
 	if (statusChanged) await recordAdminAction(req.user!.id, "REPORT_STATUS_CHANGED", "COMMUNITY_REPORT", String(req.params.id), report.title + ": " + canonicalStatus(report.status) + " → " + status + ".");
-	return res.json(serializeReport((await reports.findOne({ _id: req.params.id }))!, req.user!.id));
+	return res.json({ ...serializeReport((await reports.findOne({ _id: req.params.id }))!, req.user!.id), pointsAwarded });
 }
 
 export async function addReportComment(req: Request, res: Response) {

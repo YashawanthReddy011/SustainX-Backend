@@ -1,14 +1,33 @@
 import { randomUUID } from "node:crypto";
+import type { Document } from "mongodb";
 import { getCollection, getMongoClient, toApiDocument } from "../config/db";
 import { updateProjectProgress } from "./projectMetrics.service";
 import { activityRewardPoints, awardPointsInTransaction, getRewardRules } from "./reward.service";
+
+interface ActivityReviewHistoryEntry {
+	status: string;
+	note: string;
+	reviewedBy?: string;
+	createdAt: Date;
+}
+
+interface ActivityDocument extends Document {
+	_id: string;
+	status?: string;
+	projectId?: string;
+	userId?: string;
+	title?: string;
+	quantity?: number;
+	challengeId?: string;
+	reviewHistory?: ActivityReviewHistoryEntry[];
+}
 
 export async function verifyActivity(
   activityId: string,
   reviewNote?: string,
   reviewedBy?: string,
 ) {
-  const activities = await getCollection("Activity");
+  const activities = await getCollection<ActivityDocument>("Activity");
   const activity = await activities.findOne({ _id: activityId });
 
   if (!activity) {
@@ -36,12 +55,18 @@ export async function verifyActivity(
       const now = new Date();
       const rules = await getRewardRules(session);
       const points = activityRewardPoints(Number(current.quantity ?? 1), rules);
+      const historyEntry: ActivityReviewHistoryEntry = { status: "VERIFIED", note: reviewNote ?? "", ...(reviewedBy ? { reviewedBy } : {}), createdAt: now };
       const update = await activities.updateOne(
         { _id: activityId, status: { $ne: "VERIFIED" } },
-        {
-          $set: { status: "VERIFIED", points, reviewedAt: now, reviewNote: reviewNote ?? null },
-          $push: { reviewHistory: { status: "VERIFIED", note: reviewNote ?? "", ...(reviewedBy ? { reviewedBy } : {}), createdAt: now } },
-        },
+        [{
+          $set: {
+            status: "VERIFIED",
+            points,
+            reviewedAt: now,
+            reviewNote: { $literal: reviewNote ?? null },
+            reviewHistory: { $concatArrays: [{ $ifNull: ["$reviewHistory", []] }, [{ $literal: historyEntry }]] },
+          },
+        }],
         { session }
       );
       if (update.modifiedCount === 0) {
@@ -121,14 +146,19 @@ export async function rejectActivity(
   reviewNote?: string,
   reviewedBy?: string,
 ) {
-  const activities = await getCollection("Activity");
+  const activities = await getCollection<ActivityDocument>("Activity");
   const reviewedAt = new Date();
+  const historyEntry: ActivityReviewHistoryEntry = { status: "REJECTED", note: reviewNote ?? "", ...(reviewedBy ? { reviewedBy } : {}), createdAt: reviewedAt };
   const update = await activities.updateOne(
     { _id: activityId },
-    {
-      $set: { status: "REJECTED", reviewedAt, reviewNote: reviewNote ?? null },
-      $push: { reviewHistory: { status: "REJECTED", note: reviewNote ?? "", ...(reviewedBy ? { reviewedBy } : {}), createdAt: reviewedAt } },
-    }
+    [{
+      $set: {
+        status: "REJECTED",
+        reviewedAt,
+        reviewNote: { $literal: reviewNote ?? null },
+        reviewHistory: { $concatArrays: [{ $ifNull: ["$reviewHistory", []] }, [{ $literal: historyEntry }]] },
+      },
+    }]
   );
   if (update.matchedCount === 0) throw new Error("Activity not found");
   const activity = await activities.findOne({ _id: activityId });
@@ -141,14 +171,19 @@ export async function requestActivityChanges(
   reviewNote?: string,
   reviewedBy?: string,
 ) {
-  const activities = await getCollection("Activity");
+  const activities = await getCollection<ActivityDocument>("Activity");
   const reviewedAt = new Date();
+  const historyEntry: ActivityReviewHistoryEntry = { status: "NEEDS_INFO", note: reviewNote ?? "", ...(reviewedBy ? { reviewedBy } : {}), createdAt: reviewedAt };
   const update = await activities.updateOne(
     { _id: activityId, status: { $ne: "VERIFIED" } },
-    {
-      $set: { status: "NEEDS_INFO", reviewedAt, reviewNote: reviewNote ?? null },
-      $push: { reviewHistory: { status: "NEEDS_INFO", note: reviewNote ?? "", ...(reviewedBy ? { reviewedBy } : {}), createdAt: reviewedAt } },
-    }
+    [{
+      $set: {
+        status: "NEEDS_INFO",
+        reviewedAt,
+        reviewNote: { $literal: reviewNote ?? null },
+        reviewHistory: { $concatArrays: [{ $ifNull: ["$reviewHistory", []] }, [{ $literal: historyEntry }]] },
+      },
+    }]
   );
   if (update.matchedCount === 0) throw new Error("Activity not found or already verified");
   const activity = await activities.findOne({ _id: activityId });

@@ -361,7 +361,7 @@ export async function adminOverview(_req: Request, res: Response) {
     (await getCollection("User")).countDocuments({ role: "COMMUNITY", isDemo: { $ne: true } }),
     (await getCollection("Challenge")).countDocuments({ isDemo: { $ne: true }, deletedAt: { $exists: false }, isDeleted: { $ne: true } }),
     (await getCollection("Challenge")).countDocuments({ ...activeChallengeFilter(now), isDemo: { $ne: true } }),
-    (await getCollection("ChallengeParticipation")).countDocuments({ status: { $ne: "WITHDRAWN" } }),
+    (await getCollection("ChallengeParticipation")).countDocuments({ status: { $ne: "WITHDRAWN" }, isDemo: { $ne: true } }),
     (await getCollection("activitySubmissions")).countDocuments({ status: "PENDING", isDemo: { $ne: true } }),
     (await getCollection("activitySubmissions")).countDocuments({ status: "REJECTED", isDemo: { $ne: true } }),
     (await getCollection("Project")).countDocuments({ status: "COMPLETED", isDemo: { $ne: true }, deletedAt: { $exists: false }, isDeleted: { $ne: true } }),
@@ -370,7 +370,7 @@ export async function adminOverview(_req: Request, res: Response) {
     (await getCollection("PointsTransaction")).aggregate<any>([{ $group: { _id: "$sourceType", points: { $sum: "$points" }, transactions: { $sum: 1 } } }, { $sort: { points: -1, _id: 1 } }]).toArray(),
     (await getCollection("UserBadge")).countDocuments(),
     (await getCollection("Project")).aggregate<any>([{ $match: { isDemo: { $ne: true }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, createdAt: { $type: "date", $gte: new Date(`${firstMonth}-01T00:00:00.000Z`) } } }, { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$createdAt", timezone: "UTC" } }, count: { $sum: 1 } } }]).toArray(),
-    (await getCollection("ChallengeParticipation")).aggregate<any>([{ $match: { status: { $ne: "WITHDRAWN" }, joinedAt: { $type: "date", $gte: new Date(`${firstMonth}-01T00:00:00.000Z`) } } }, { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$joinedAt", timezone: "UTC" } }, count: { $sum: 1 } } }]).toArray(),
+    (await getCollection("ChallengeParticipation")).aggregate<any>([{ $match: { status: { $ne: "WITHDRAWN" }, isDemo: { $ne: true }, joinedAt: { $type: "date", $gte: new Date(`${firstMonth}-01T00:00:00.000Z`) } } }, { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$joinedAt", timezone: "UTC" } }, count: { $sum: 1 } } }]).toArray(),
     (await getCollection("environmentalActivities")).aggregate<any>([{ $match: { isDemo: { $ne: true }, verifiedAt: { $type: "date", $gte: new Date(`${firstMonth}-01T00:00:00.000Z`) } } }, { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$verifiedAt", timezone: "UTC" } }, count: { $sum: 1 }, quantity: { $sum: { $ifNull: ["$quantity", 0] } } } }]).toArray(),
     (await getCollection("Activity")).aggregate<any>([
       { $match: { isDemo: { $ne: true }, createdAt: { $type: "date", $gte: new Date(`${firstMonth}-01T00:00:00.000Z`) } } },

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Request, Response } from "express";
+import type { Document } from "mongodb";
 import { getCollection, getMongoClient, toApiDocument } from "../config/db";
 import { getApiPagination } from "../middleware/apiV1";
 import { recordAdminAction } from "../services/adminAudit.service";
@@ -9,6 +10,18 @@ export const COMMUNITY_REPORT_CATEGORIES = [
 	"Water Problems", "Waste Management", "Air Pollution", "Plastic Pollution", "Tree and Green Cover",
 	"Energy Waste", "Public Cleanliness", "Community Safety and Accessibility", "Other",
 ] as const;
+
+interface CommunityReportHistoryEntry {
+	status: string;
+	changedBy: string;
+	note: string;
+	createdAt: Date;
+}
+
+interface CommunityReportDocument extends Document {
+	_id: string;
+	statusHistory?: CommunityReportHistoryEntry[];
+}
 
 const statusAliases: Record<string, string[]> = {
 	PENDING_REVIEW: ["PENDING_REVIEW", "SUBMITTED", "REPORTED", "UNDER_REVIEW"],
@@ -73,7 +86,7 @@ function serializeReport(report: Record<string, any>, userId?: string) {
 	const publicCoordinate = (value: number | null) => value === null ? undefined : Math.round(value * 10) / 10;
 	const publicFields = {
 		_id: report._id, title: report.title, description: report.description, category: canonicalCategory(report.category), status: canonicalStatus(report.status),
-		location: String(report.publicLocation ?? "").trim() || "Community area", sdgNumbers: report.sdgNumbers, createdAt: report.createdAt,
+		location: String(report.publicLocation ?? "").trim() || "Community area", sdgNumbers: report.sdgNumbers, createdAt: report.createdAt, isDemo: report.isDemo === true,
 		relatedProjectIds: report.relatedProjectIds ?? [], relatedChallengeIds: report.relatedChallengeIds ?? [],
 		...(canonicalStatus(report.status) === "RESOLVED" ? { resolutionDetails: report.resolutionDetails } : {}),
 		updates: report.updates,
@@ -115,8 +128,8 @@ async function filterPublicReportRelations(reports: Array<Record<string, any>>) 
 	const projectIds = [...new Set(reports.flatMap((report) => Array.isArray(report.relatedProjectIds) ? report.relatedProjectIds.map(String) : []))];
 	const challengeIds = [...new Set(reports.flatMap((report) => Array.isArray(report.relatedChallengeIds) ? report.relatedChallengeIds.map(String) : []))];
 	const [projects, challenges] = await Promise.all([
-		projectIds.length ? (await getCollection("Project")).find({ _id: { $in: projectIds }, status: { $in: ["PUBLISHED", "ACTIVE", "COMPLETED"] }, visibility: { $ne: "PRIVATE" }, isPublished: { $ne: false }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, isDemo: { $ne: true } }, { projection: { _id: 1 } }).toArray() : [],
-		challengeIds.length ? (await getCollection("Challenge")).find({ _id: { $in: challengeIds }, status: { $in: ["ACTIVE", "PUBLISHED"] }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, isDemo: { $ne: true } }, { projection: { _id: 1 } }).toArray() : [],
+		projectIds.length ? (await getCollection("Project")).find({ _id: { $in: projectIds }, status: { $in: ["PUBLISHED", "ACTIVE", "COMPLETED"] }, visibility: { $ne: "PRIVATE" }, isPublished: { $ne: false }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, ...(process.env.NODE_ENV === "production" ? { isDemo: { $ne: true } } : {}) }, { projection: { _id: 1 } }).toArray() : [],
+		challengeIds.length ? (await getCollection("Challenge")).find({ _id: { $in: challengeIds }, status: { $in: ["ACTIVE", "PUBLISHED"] }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, ...(process.env.NODE_ENV === "production" ? { isDemo: { $ne: true } } : {}) }, { projection: { _id: 1 } }).toArray() : [],
 	]);
 	const visibleProjects = new Set(projects.map((item) => String(item._id)));
 	const visibleChallenges = new Set(challenges.map((item) => String(item._id)));
@@ -128,7 +141,8 @@ async function filterPublicReportRelations(reports: Array<Record<string, any>>) 
 }
 
 async function queryReports(req: Request, res: Response, scope: "PUBLIC" | "MINE" | "ADMIN") {
-	const filter: Record<string, any> = { deletedAt: { $exists: false }, isDeleted: { $ne: true }, isDemo: { $ne: true } };
+	const filter: Record<string, any> = { deletedAt: { $exists: false }, isDeleted: { $ne: true } };
+	if (process.env.NODE_ENV === "production") filter.isDemo = { $ne: true };
 	if (scope === "MINE") filter.createdBy = req.user!.id;
 	if (scope === "PUBLIC") {
 		filter.status = { $in: publicReportStatuses };
@@ -397,13 +411,17 @@ export async function reopenReport(req: Request, res: Response) {
 }
 
 export async function addReporterInformation(req: Request, res: Response) {
-	const reports = await getCollection("CommunityReport");
+	const reports = await getCollection<CommunityReportDocument>("CommunityReport");
 	const report = await reports.findOne({ _id: req.params.id, createdBy: req.user!.id, status: "NEEDS_INFO", deletedAt: { $exists: false }, isDeleted: { $ne: true } });
 	if (!report) return res.status(404).json({ error: "This report is not waiting for your information." });
 	const description = String(req.body.description).trim();
 	const addedInformation = String(req.body.addedInformation).trim();
 	const now = new Date();
-	const changed = await reports.updateOne({ _id: report._id, status: "NEEDS_INFO", createdBy: req.user!.id }, { $set: { description, status: "PENDING_REVIEW", updatedAt: now }, $push: { statusHistory: { status: "PENDING_REVIEW", changedBy: req.user!.id, note: "Reporter added requested information", createdAt: now } } });
+	const historyEntry: CommunityReportHistoryEntry = { status: "PENDING_REVIEW", changedBy: req.user!.id, note: "Reporter added requested information", createdAt: now };
+	const changed = await reports.updateOne(
+		{ _id: report._id, status: "NEEDS_INFO", createdBy: req.user!.id },
+		[{ $set: { description: { $literal: description }, status: "PENDING_REVIEW", updatedAt: now, statusHistory: { $concatArrays: [{ $ifNull: ["$statusHistory", []] }, [{ $literal: historyEntry }]] } } }],
+	);
 	if (!changed.modifiedCount) return res.status(409).json({ error: "This report changed while you were adding information. Reload and try again." });
 	await (await getCollection("ReportUpdate")).insertOne({ _id: randomUUID(), reportId: String(report._id), message: addedInformation, isPublic: false, authorId: req.user!.id, authorName: "Reporter", createdAt: now });
 	const admins = await (await getCollection("User")).find({ role: "ADMIN", status: "ACTIVE" }, { projection: { _id: 1 } }).toArray();

@@ -1,6 +1,5 @@
 import { Request, Response } from "express";
-import { ChatServiceError, addGroupMembers as addGroupMembersService, blockChatUser, consumeChatMessageRateLimit, createDirectConversation, createGroupConversation, getConversationMessages, getUnreadChatCount, listBlockedChatUsers, listChatModerationReports, listChatUsers, listConversations, markConversationRead, moderateChatReport, openCommunityConversation, openContextConversation, openSdgConversation, removeGroupMember as removeGroupMemberService, reportChatMessage, searchConversationMessages, sendConversationMessage, setConversationMuted, unblockChatUser, updateGroupTitle } from "../services/chat.service";
-import { recordAdminAction } from "../services/adminAudit.service";
+import { ChatServiceError, addGroupMembers as addGroupMembersService, blockChatUser, consumeChatMessageRateLimit, createDirectConversation, createGroupConversation, getChatSettings, getConversationMessages, getUnreadChatCount, listBlockedChatUsers, listChatModerationReports, listChatUsers, listConversations, markConversationRead, moderateChatReport, openCommunityConversation, openContextConversation, openSdgConversation, removeGroupMember as removeGroupMemberService, reportChatMessage, searchConversationMessages, sendConversationMessage, setConversationMuted, unblockChatUser, updateGroupTitle } from "../services/chat.service";
 import { getApiPagination, setApiPaginationTotal } from "../middleware/apiV1";
 import { getCollection } from "../config/db";
 
@@ -97,7 +96,8 @@ export async function getMessagesByConversation(req: Request, res: Response) {
 }
 
 export async function sendMessageHttp(req: Request, res: Response) {
-  const rate = await consumeChatMessageRateLimit(req.user!.id, 30, 60_000);
+	const settings = await getChatSettings();
+  const rate = await consumeChatMessageRateLimit(req.user!.id, settings.messagesPerMinute, 60_000);
   if (!rate.allowed) {
     res.setHeader("Retry-After", String(rate.retryAfterSeconds));
     return res.status(429).json({ error: `You are sending messages too quickly. Try again in ${rate.retryAfterSeconds} seconds.` });
@@ -158,22 +158,21 @@ export async function getBlockedUsers(req: Request, res: Response) {
 
 export async function reportMessage(req: Request, res: Response) {
   try {
-    const result = await reportChatMessage(req.user!.id, routeParam(req.params.messageId), req.body.reason);
+    const result = await reportChatMessage(req.user!.id, routeParam(req.params.messageId), req.body.reason, req.body.category);
     req.app.get("io")?.to("role:ADMIN").emit("chat:report-created", { reportId: result.id });
     return res.status(201).json(result);
   }
   catch (error) { return handleChatError(res, error); }
 }
 
-export async function getModerationReports(_req: Request, res: Response) {
-  return res.json(await listChatModerationReports());
+export async function getModerationReports(req: Request, res: Response) {
+  return res.json(await listChatModerationReports(req.user!.id));
 }
 
 export async function moderateReport(req: Request, res: Response) {
   try {
     const reportId = routeParam(req.params.reportId);
-    const result = await moderateChatReport(reportId, req.user!.id, req.body.action, req.body.note ?? "");
-    await recordAdminAction(req.user!.id, `CHAT_REPORT_${req.body.action}`, "CHAT_REPORT", reportId, `Chat report ${req.body.action.toLowerCase()}.`);
+    const result = await moderateChatReport(reportId, req.user!.id, req.body.action, req.body.note ?? "", req.body.restrictionHours);
     if (req.body.action === "REMOVE_MESSAGE") req.app.get("io")?.to(`conversation:${result.conversationId}`).emit("message:removed", { conversationId: result.conversationId, messageId: result.messageId });
     req.app.get("io")?.to("role:ADMIN").emit("chat:report-updated", { reportId: result.id, status: result.status });
     return res.json(result);

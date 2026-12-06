@@ -6,7 +6,7 @@ import type { UploadApiResponse } from "cloudinary";
 
 import { getCollection } from "../config/db";
 import { cloudinary, isCloudinaryConfigured } from "../config/cloudinary";
-import { assertConversationMember, ChatServiceError } from "../services/chat.service";
+import { assertChatSendingAllowed, assertConversationMember, ChatServiceError, getChatSettings } from "../services/chat.service";
 import { createChatAttachmentUrl } from "../utils/chatAttachment";
 import { logger } from "../utils/logger";
 
@@ -16,24 +16,28 @@ const allowedMimeTypes = new Set([
 	"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 ]);
 
-const upload = multer({
-	storage: multer.memoryStorage(),
-	limits: { fileSize: 10 * 1024 * 1024, files: 1 },
-	fileFilter: (_req, file, callback) => {
-		if (!allowedMimeTypes.has(file.mimetype)) return callback(new Error("Choose an image, PDF, DOCX, or TXT file."));
-		callback(null, true);
-	},
-});
-
-export function parseChatAttachmentUpload(req: Request, res: Response, next: NextFunction) {
-	upload.single("file")(req, res, (error) => {
-		if (error instanceof multer.MulterError) {
-			const tooLarge = error.code === "LIMIT_FILE_SIZE";
-			return res.status(tooLarge ? 413 : 400).json({ error: tooLarge ? "Attachments must be 10 MB or smaller." : "Upload one attachment at a time." });
-		}
-		if (error) return res.status(400).json({ error: error.message || "Unable to process this attachment." });
-		return next();
-	});
+export async function parseChatAttachmentUpload(req: Request, res: Response, next: NextFunction) {
+	try {
+		const settings = await getChatSettings();
+		const upload = multer({
+			storage: multer.memoryStorage(),
+			limits: { fileSize: settings.maxAttachmentSizeMb * 1024 * 1024, files: 1 },
+			fileFilter: (_req, file, callback) => {
+				if (!allowedMimeTypes.has(file.mimetype) || !settings.allowedAttachmentTypes.includes(file.mimetype)) return callback(new Error("This attachment type is not allowed by the communication settings."));
+				callback(null, true);
+			},
+		});
+		upload.single("file")(req, res, (error) => {
+			if (error instanceof multer.MulterError) {
+				const tooLarge = error.code === "LIMIT_FILE_SIZE";
+				return res.status(tooLarge ? 413 : 400).json({ error: tooLarge ? `Attachments must be ${settings.maxAttachmentSizeMb} MB or smaller.` : "Upload one attachment at a time." });
+			}
+			if (error) return res.status(400).json({ error: error.message || "Unable to process this attachment." });
+			return next();
+		});
+	} catch (error) {
+		return next(error);
+	}
 }
 
 function matchesFileSignature(buffer: Buffer, mimeType: string) {
@@ -107,6 +111,7 @@ export async function uploadChatAttachment(req: Request, res: Response, next: Ne
 	if (!req.file) return res.status(400).json({ error: "Choose an image, PDF, DOCX, or TXT file." });
 	try {
 		await assertConversationMember(req.user!.id, conversationId);
+		await assertChatSendingAllowed(req.user!.id, conversationId);
 	} catch (error) {
 		if (error instanceof ChatServiceError) return res.status(error.status).json({ error: error.message });
 		return next(error);

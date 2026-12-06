@@ -25,13 +25,13 @@ Set `DATABASE_URL` in `backend/.env` to your MongoDB connection string first. Th
 
 The HTTP server binds immediately and reports database readiness through `GET /api/health`. While MongoDB initialization is pending or unavailable, database-backed API routes return HTTP 503 and the server retries initialization. If readiness stays unavailable, check the backend process logs for `SustainX database initialization failed`. Verify that `DATABASE_URL` is set in the backend process and that its runtime can reach the MongoDB host. For Atlas, check the project's Network Access list for the runtime's public egress IP and make sure its firewall, VPN, or network allows outbound TCP on port 27017. After correcting the connection issue, verify `GET /api/health`; the API retries initialization every 10 seconds. For Atlas, see [connection troubleshooting](https://www.mongodb.com/docs/atlas/troubleshoot-connection/) and [driver connection requirements](https://www.mongodb.com/docs/atlas/driver-connection/).
 
-Authentication is configured in the same file. Set a private `DEMO_ACCOUNT_PASSWORD` with at least 12 characters before seeding. `npm run seed` uses it for the three local demo accounts and upgrades older demo records that do not have password hashes yet. Do not use demo accounts in production.
+Authentication is configured in the same file. Set a private `DEMO_ACCOUNT_PASSWORD` with at least 12 characters before seeding. The demo seed refuses to run in production, refuses to overwrite records that are not already marked as demo data, and requires `ALLOW_REMOTE_DEMO_SEED=true` for a non-local MongoDB URL. Only set that flag after explicitly confirming the target database. Never use demo accounts in production.
 
 New public registrations create active student accounts immediately; the current registration flow does not require email verification. The verification and password recovery endpoints remain for older accounts and recovery workflows. In production, configure either `AUTH_EMAIL_API_KEY` and `AUTH_EMAIL_FROM` for Resend or `SMTP_USER` and `SMTP_PASS` for SMTP, and set `JWT_SECRET` to a random value of at least 32 characters. The frontend origin for recovery links is `CLIENT_URL`.
 
 Passwords are hashed with bcrypt. Browser sessions use two-hour HttpOnly cookies; production cookies are Secure and use SameSite=None for the separately hosted app origins. State-changing cookie requests must come from `CLIENT_URL` or `ADMIN_URL`. The API still accepts bearer tokens for non-browser clients. Logout revokes the current session, password resets revoke all sessions, and protected requests load the user's current role and status from MongoDB. Admin sign-in requires the email, password, and backend-configured admin access key. Login and recovery throttles use MongoDB-backed counters. Chat message throttling remains process-local, so use shared chat rate limits and Socket.IO infrastructure before scaling to multiple API instances.
 
-For local demos only, set `DEMO_ACCOUNT_PASSWORD` and run `npm run seed`. It creates the sample challenges/projects/community reports and these demo accounts:
+For development demos, set `DEMO_ACCOUNT_PASSWORD` and run `npm run seed`. If `DATABASE_URL` points to a remote cluster, also set `ALLOW_REMOTE_DEMO_SEED=true` only after confirming that the selected database is the intended target. The idempotent seed features five SDGs and creates linked sample projects, challenges, community reports and activities, EcoGuard homepage highlights, official group conversations, and student/admin/community demo accounts:
 
 - `student@sustainx.local` (student)
 - `community@sustainx.local` (community)
@@ -43,7 +43,7 @@ The API inserts any missing official SDG records at startup without overwriting 
 npm run seed:sdgs
 ```
 
-`npm run seed` also creates demo accounts and sample projects/challenges/reports. Do not run it against a production database.
+Sample records are marked as demo data and excluded from verified impact totals; no points are awarded and no EcoGuard evidence is fabricated. Demo homepage content is hidden in production until an administrator saves or publishes real content.
 
 ## Routes
 

@@ -1,10 +1,21 @@
 import { randomUUID } from "node:crypto";
 import type { Request, Response } from "express";
+import type { Document } from "mongodb";
 import { getCollection, getMongoClient, toApiDocument } from "../config/db";
 import { recordAdminAction } from "../services/adminAudit.service";
 import { awardPointsInTransaction } from "../services/reward.service";
 
 const publicStatuses = ["PUBLISHED", "ONGOING", "COMPLETED"];
+
+interface ActivityRegistrationDocument extends Document {
+	_id: string;
+	activityId: string;
+	studentId: string;
+	status: string;
+	registeredAt: Date;
+	createdAt: Date;
+	updatedAt: Date;
+}
 
 async function activityView(activity: Record<string, any>, userId?: string, admin = false) {
 	const id = String(activity._id);
@@ -23,6 +34,7 @@ async function activityView(activity: Record<string, any>, userId?: string, admi
 
 export async function listCommunityActivities(req: Request, res: Response) {
 	const filter: Record<string, unknown> = { status: { $in: publicStatuses } };
+	if (process.env.NODE_ENV === "production") filter.isDemo = { $ne: true };
 	if (typeof req.query.sdg === "string" && /^([1-9]|1[0-7])$/.test(req.query.sdg)) filter.sdgNumbers = Number(req.query.sdg);
 	if (typeof req.query.search === "string") {
 		const term = req.query.search.trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -34,15 +46,16 @@ export async function listCommunityActivities(req: Request, res: Response) {
 
 export async function getCommunityActivity(req: Request, res: Response) {
 	const activity = await (await getCollection("CommunityActivity")).findOne({ _id: req.params.id, status: { $in: publicStatuses } });
-	if (!activity) return res.status(404).json({ error: "Community activity not found." });
+	if (!activity || (process.env.NODE_ENV === "production" && activity.isDemo === true)) return res.status(404).json({ error: "Community activity not found." });
 	return res.json(await activityView(activity, req.user?.id));
 }
 
 export async function getCommunityActivityStats(req: Request, res: Response) {
 	const admin = req.user?.role === "ADMIN";
 	const activities = await getCollection("CommunityActivity");
-	const registrations = await getCollection("ActivityRegistration");
-	const activityFilter = admin ? {} : { status: { $in: publicStatuses } };
+	const registrations = await getCollection<ActivityRegistrationDocument>("ActivityRegistration");
+	const activityFilter: Record<string, unknown> = { isDemo: { $ne: true } };
+	if (!admin) activityFilter.status = { $in: publicStatuses };
 	const [totalActivities, byStatus] = await Promise.all([
 		activities.countDocuments(activityFilter),
 		activities.aggregate([{ $match: activityFilter }, { $group: { _id: "$status", count: { $sum: 1 } } }]).toArray(),
@@ -143,13 +156,14 @@ export async function registerForCommunityActivity(req: Request, res: Response) 
 	const now = new Date();
 	if (activity.registrationDeadline && new Date(activity.registrationDeadline) < now) return res.status(409).json({ error: "The registration deadline has passed." });
 	if (activity.eventDate && new Date(activity.eventDate) < now) return res.status(409).json({ error: "This activity has already taken place." });
-	const registrations = await getCollection("ActivityRegistration");
+	const registrations = await getCollection<ActivityRegistrationDocument>("ActivityRegistration");
 	const existing = await registrations.findOne({ activityId: String(activity._id), studentId: req.user!.id });
 	if (existing) return res.status(409).json({ error: "You are already registered for this activity." });
 	const capacity = Number(activity.maxParticipants ?? 0);
 	const client = await getMongoClient();
 	const session = client.startSession();
-	let registration: Record<string, any> | null = null;
+	const registrationId = randomUUID();
+	let registration: ActivityRegistrationDocument | null = null;
 	try {
 		await session.withTransaction(async () => {
 			if (capacity > 0) {
@@ -159,7 +173,7 @@ export async function registerForCommunityActivity(req: Request, res: Response) 
 				const reserved = await activities.updateOne({ _id: activity._id, status: { $in: ["PUBLISHED", "ONGOING"] } }, { $inc: { registeredCount: 1 }, $set: { updatedAt: now } }, { session });
 				if (!reserved.matchedCount) throw Object.assign(new Error("This activity is no longer accepting registrations."), { code: "NOT_ACCEPTING" });
 			}
-			registration = { _id: randomUUID(), activityId: String(activity._id), studentId: req.user!.id, status: "REGISTERED", registeredAt: now, createdAt: now, updatedAt: now };
+			registration = { _id: registrationId, activityId: String(activity._id), studentId: req.user!.id, status: "REGISTERED", registeredAt: now, createdAt: now, updatedAt: now };
 			await registrations.insertOne(registration, { session });
 		});
 	} catch (error) {
@@ -171,7 +185,7 @@ export async function registerForCommunityActivity(req: Request, res: Response) 
 	const user = await (await getCollection("User")).findOne({ _id: req.user!.id }, { projection: { name: 1 } });
 	await (await getCollection("Notification")).insertOne({ _id: randomUUID(), userId: activity.createdBy, title: "New community volunteer", message: `${user?.name ?? "A student"} registered for ${activity.title}.`, createdAt: now, read: false });
 	const io = req.app.get("io") as { to: (room: string) => { emit: (event: string, payload: unknown) => void }; emit: (event: string, payload: unknown) => void } | undefined;
-	if (io) { io.emit("community:activity-registered", { activityId: String(activity._id) }); if (activity.createdBy) io.to(`user:${activity.createdBy}`).emit("community:activity-registered", { activityId: String(activity._id), registrationId: registration?._id }); }
+	if (io) { io.emit("community:activity-registered", { activityId: String(activity._id) }); if (activity.createdBy) io.to(`user:${activity.createdBy}`).emit("community:activity-registered", { activityId: String(activity._id), registrationId }); }
 	return res.status(201).json({ registration: toApiDocument(registration!), message: "Your volunteer registration is confirmed." });
 }
 

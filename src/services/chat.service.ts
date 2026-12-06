@@ -16,6 +16,68 @@ export class ChatServiceError extends Error {
 const memberId = (conversationId: string, userId: string) => `${conversationId}:${userId}`;
 const roomId = (conversationId: string) => `conversation:${conversationId}`;
 const duplicateKey = (error: unknown) => typeof error === "object" && error !== null && "code" in error && error.code === 11000;
+const DEFAULT_CHAT_SETTINGS = {
+	maxMessageLength: 4000,
+	messagesPerMinute: 30,
+	maxAttachmentSizeMb: 10,
+	allowedAttachmentTypes: ["image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf", "text/plain", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+	allowDirectMessages: true,
+	allowGroupCreation: true,
+};
+
+export type ChatRestrictionType = "WARNING" | "TEMPORARY_MESSAGING_RESTRICTION" | "GROUP_RESTRICTION" | "COMMUNICATION_SUSPENSION" | "PERMANENT_COMMUNICATION_BAN";
+export type ChatMessageReportAction = "DISMISS" | "REMOVE_MESSAGE" | "WARN_USER" | "RESTRICT_USER" | "ESCALATE";
+
+export async function getChatSettings() {
+	const stored = await (await getCollection("ChatSettings")).findOne({ _id: "default" });
+	if (!stored) return DEFAULT_CHAT_SETTINGS;
+	const maxMessageLength = Number(stored.maxMessageLength);
+	const messagesPerMinute = Number(stored.messagesPerMinute);
+	const maxAttachmentSizeMb = Number(stored.maxAttachmentSizeMb);
+	if (!Number.isInteger(maxMessageLength) || maxMessageLength < 1 || maxMessageLength > 4000 ||
+		!Number.isInteger(messagesPerMinute) || messagesPerMinute < 1 || messagesPerMinute > 300 ||
+		!Number.isInteger(maxAttachmentSizeMb) || maxAttachmentSizeMb < 1 || maxAttachmentSizeMb > 10 ||
+		!Array.isArray(stored.allowedAttachmentTypes) ||
+		typeof stored.allowDirectMessages !== "boolean" ||
+		typeof stored.allowGroupCreation !== "boolean") {
+		throw new Error("Stored communication settings are invalid.");
+	}
+	return {
+		maxMessageLength,
+		messagesPerMinute,
+		maxAttachmentSizeMb,
+		allowedAttachmentTypes: stored.allowedAttachmentTypes.filter((value: unknown): value is string => typeof value === "string"),
+		allowDirectMessages: stored.allowDirectMessages,
+		allowGroupCreation: stored.allowGroupCreation,
+	};
+}
+
+export async function recordChatAuditAction(actorId: string, action: string, targetType: string, targetId: string, reason = "") {
+	await (await getCollection("ChatAuditLog")).insertOne({
+		_id: randomUUID(),
+		actorId,
+		action,
+		targetType,
+		targetId,
+		reason: reason.trim().slice(0, 1000),
+		createdAt: new Date(),
+	});
+}
+
+export async function assertChatSendingAllowed(userId: string, conversationId: string) {
+	const now = new Date();
+	const restriction = await (await getCollection("ChatRestriction")).findOne({
+		userId,
+		status: "ACTIVE",
+		type: { $in: ["TEMPORARY_MESSAGING_RESTRICTION", "GROUP_RESTRICTION", "COMMUNICATION_SUSPENSION", "PERMANENT_COMMUNICATION_BAN"] },
+		startsAt: { $lte: now },
+		$and: [
+			{ $or: [{ expiresAt: { $exists: false } }, { expiresAt: null }, { expiresAt: { $gt: now } }] },
+			{ $or: [{ conversationId: { $exists: false } }, { conversationId: null }, { conversationId }] },
+		],
+	});
+	if (restriction) throw new ChatServiceError(403, "Messaging is restricted for this account or conversation.");
+}
 
 export async function ensureChatIndexes() {
   await (await getCollection("Conversation")).createIndex({ directKey: 1 }, { unique: true, sparse: true, name: "chat_direct_unique" });
@@ -28,6 +90,9 @@ export async function ensureChatIndexes() {
   await (await getCollection("UserBlock")).createIndex({ blockerId: 1, blockedId: 1 }, { unique: true, name: "chat_block_unique" });
   await (await getCollection("Notification")).createIndex({ userId: 1, read: 1, createdAt: -1 }, { name: "notification_unread" });
   await (await getCollection("ChatRateLimit")).createIndex({ resetAt: 1 }, { expireAfterSeconds: 0, name: "chat_rate_limit_ttl" });
+	await (await getCollection("ChatAuditLog")).createIndex({ createdAt: -1 }, { name: "chat_audit_recent" });
+	await (await getCollection("ChatAuditLog")).createIndex({ targetType: 1, targetId: 1, createdAt: -1 }, { name: "chat_audit_target" });
+	await (await getCollection("ChatRestriction")).createIndex({ userId: 1, status: 1, expiresAt: 1 }, { name: "chat_restriction_user" });
 }
 
 export async function consumeChatMessageRateLimit(userId: string, maxMessages: number, windowMs: number) {
@@ -144,6 +209,7 @@ async function getUserRole(userId: string): Promise<Role | null> {
 }
 
 export async function createDirectConversation(userId: string, otherUserId: string) {
+	if (!(await getChatSettings()).allowDirectMessages) throw new ChatServiceError(403, "Direct messaging is disabled by the platform.");
   if (!otherUserId || otherUserId === userId) throw new ChatServiceError(400, "Choose another user to start a chat.");
   const otherRole = await getUserRole(otherUserId);
   if (!otherRole) throw new ChatServiceError(404, "User not found.");
@@ -169,6 +235,7 @@ export async function createDirectConversation(userId: string, otherUserId: stri
 }
 
 export async function createGroupConversation(userId: string, title: string, requestedMemberIds: string[]) {
+	if (!(await getChatSettings()).allowGroupCreation) throw new ChatServiceError(403, "Group creation is disabled by the platform.");
   const uniqueMemberIds = [...new Set(requestedMemberIds.map((id) => id.trim()).filter(Boolean))];
   if (!uniqueMemberIds.length) throw new ChatServiceError(400, "Select at least one other member for this group.");
   const users = await getCollection("User");
@@ -182,6 +249,42 @@ export async function createGroupConversation(userId: string, title: string, req
   await (await getCollection("Conversation")).insertOne(conversation);
   for (const id of memberIds) await addMember(conversation._id, id);
   return toApiDocument(conversation);
+}
+
+export async function createOfficialGroup(userId: string, input: {
+	title: string;
+	description: string;
+	category: string;
+	imageUrl?: string;
+	visibility: "PUBLIC" | "PRIVATE";
+	joinPermission: "OPEN" | "INVITE_ONLY" | "REQUEST";
+	messagePermission: "ALL_MEMBERS" | "ADMINS_ONLY";
+	memberIds: string[];
+}) {
+	const memberIds = [...new Set([userId, ...input.memberIds.map((id) => id.trim()).filter(Boolean)])];
+	if (memberIds.length > 200) throw new ChatServiceError(400, "Official groups can have up to 200 members.");
+	const users = await (await getCollection("User")).find({ _id: { $in: memberIds }, status: "ACTIVE", emailVerified: true }, { projection: { _id: 1 } }).toArray();
+	if (users.length !== memberIds.length) throw new ChatServiceError(400, "One or more selected accounts are unavailable.");
+	const conversation = {
+		_id: randomUUID(),
+		type: "GROUP",
+		groupType: "OFFICIAL",
+		title: input.title.trim(),
+		description: input.description.trim(),
+		category: input.category,
+		imageUrl: input.imageUrl || "",
+		visibility: input.visibility,
+		joinPermission: input.joinPermission,
+		messagePermission: input.messagePermission,
+		groupAdminIds: [userId],
+		status: "ACTIVE",
+		createdBy: userId,
+		createdAt: new Date(),
+		updatedAt: new Date(),
+	};
+	await (await getCollection("Conversation")).insertOne(conversation);
+	for (const id of memberIds) await addMember(conversation._id, id);
+	return toApiDocument(conversation);
 }
 
 async function assertGroupAdmin(userId: string, conversationId: string) {
@@ -452,9 +555,16 @@ export async function searchConversationMessages(userId: string, conversationId:
 
 export async function sendConversationMessage(userId: string, conversationId: string, contentInput: string, attachmentId?: string, clientMessageId?: string) {
   const { conversation } = await assertConversationMember(userId, conversationId);
+	if (conversation.status === "RESTRICTED" || conversation.status === "ARCHIVED") throw new ChatServiceError(403, "This conversation is not accepting messages.");
+	await assertChatSendingAllowed(userId, conversationId);
+	const settings = await getChatSettings();
+	if (conversation.type === "DIRECT" && !settings.allowDirectMessages) throw new ChatServiceError(403, "Direct messaging is disabled by the platform.");
   const content = contentInput.trim();
   if (!content && !attachmentId) throw new ChatServiceError(400, "Write a message or attach a file.");
-  if (content.length > 4000) throw new ChatServiceError(400, "Messages can contain up to 4,000 characters.");
+  if (content.length > settings.maxMessageLength) throw new ChatServiceError(400, `Messages can contain up to ${settings.maxMessageLength} characters.`);
+	if (conversation.messagePermission === "ADMINS_ONLY" && !conversation.groupAdminIds?.includes(userId) && conversation.createdBy !== userId) {
+		throw new ChatServiceError(403, "Only group administrators can post in this group.");
+	}
   if (clientMessageId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientMessageId)) {
     throw new ChatServiceError(400, "Invalid message identifier.");
   }
@@ -478,6 +588,9 @@ export async function sendConversationMessage(userId: string, conversationId: st
   if (attachmentId) {
     attachment = await (await getCollection("Media")).findOne({ _id: attachmentId, userId, conversationId, category: "CHAT_ATTACHMENT" }, { projection: { url: 1, publicId: 1, resourceType: 1, format: 1, fileName: 1, mimeType: 1, size: 1 } });
     if (!attachment) throw new ChatServiceError(400, "Upload the attachment to this conversation before sending it.");
+		if (!settings.allowedAttachmentTypes.includes(String(attachment.mimeType)) || Number(attachment.size) > settings.maxAttachmentSizeMb * 1024 * 1024) {
+			throw new ChatServiceError(400, "This attachment type or size is not allowed by the communication settings.");
+		}
   }
 
   const user = await (await getCollection("User")).findOne({ _id: userId, status: "ACTIVE", emailVerified: true }, { projection: { name: 1, role: 1, avatarUrl: 1 } });
@@ -564,14 +677,14 @@ export async function listBlockedChatUsers(userId: string) {
   return blocks.map((item) => ({ id: String(item.blockedId), name: userById.get(String(item.blockedId))?.name ?? "SustainX member", email: userById.get(String(item.blockedId))?.email ?? "", blockedAt: item.createdAt }));
 }
 
-export async function reportChatMessage(reporterId: string, messageId: string, reason: string) {
+export async function reportChatMessage(reporterId: string, messageId: string, reason: string, category = "OTHER") {
   const message = await (await getCollection("Message")).findOne({ _id: messageId, moderationStatus: { $ne: "REMOVED" } });
   if (!message) throw new ChatServiceError(404, "Message not found.");
   await assertConversationMember(reporterId, String(message.conversationId));
   if (message.userId === reporterId) throw new ChatServiceError(400, "You cannot report your own message.");
   const _id = randomUUID();
   try {
-    await (await getCollection("MessageReport")).insertOne({ _id, messageId, conversationId: message.conversationId, reporterId, reason: reason.trim(), status: "OPEN", createdAt: new Date() });
+    await (await getCollection("MessageReport")).insertOne({ _id, messageId, conversationId: message.conversationId, reporterId, category, reason: reason.trim(), status: "OPEN", createdAt: new Date() });
   } catch (error) {
     if (duplicateKey(error)) throw new ChatServiceError(409, "You already reported this message.");
     throw error;
@@ -579,10 +692,11 @@ export async function reportChatMessage(reporterId: string, messageId: string, r
   return { id: _id, status: "OPEN" };
 }
 
-export async function listChatModerationReports() {
+export async function listChatModerationReports(adminId: string) {
   const reports = await (await getCollection("MessageReport")).find({ status: "OPEN" }).sort({ createdAt: -1 }).limit(100).toArray();
   const result = [];
   for (const report of reports) {
+		await recordChatAuditAction(adminId, "REPORTED_MESSAGE_CONTENT_ACCESSED", "MESSAGE_REPORT", String(report._id));
     const [message, reporter] = await Promise.all([
       (await getCollection("Message")).findOne({ _id: report.messageId }),
       (await getCollection("User")).findOne({ _id: report.reporterId }, { projection: { name: 1, email: 1 } }),
@@ -592,22 +706,48 @@ export async function listChatModerationReports() {
     const attachmentUrl = message?.attachmentPublicId && message?.attachmentFormat && message?.attachmentResourceType
       ? createChatAttachmentUrl(message.attachmentPublicId, message.attachmentFormat, message.attachmentResourceType)
       : message?.attachmentUrl;
-    result.push({ id: String(report._id), messageId: String(report.messageId), conversationId: String(report.conversationId), reason: report.reason, createdAt: report.createdAt, reporter: { id: String(report.reporterId), name: reporter?.name ?? "Unknown", email: reporter?.email ?? "" }, author: { id: String(message?.userId ?? ""), name: author?.name ?? "Unknown", email: author?.email ?? "" }, content: message?.content ?? "[message unavailable]", attachmentUrl, conversation: conversation?.title || conversation?.type || "Chat" });
+    result.push({ id: String(report._id), messageId: String(report.messageId), conversationId: String(report.conversationId), category: report.category ?? "OTHER", reason: report.reason, createdAt: report.createdAt, reporter: { id: String(report.reporterId), name: reporter?.name ?? "Unknown", email: reporter?.email ?? "" }, author: { id: String(message?.userId ?? ""), name: author?.name ?? "Unknown", email: author?.email ?? "" }, content: message?.content ?? "[message unavailable]", attachmentUrl, conversation: conversation?.title || conversation?.type || "Chat" });
   }
   return result;
 }
 
-export async function moderateChatReport(reportId: string, moderatorId: string, action: "DISMISS" | "REMOVE_MESSAGE", note: string) {
+export async function moderateChatReport(reportId: string, moderatorId: string, action: ChatMessageReportAction, note: string, restrictionHours = 24) {
   const reports = await getCollection("MessageReport");
   const report = await reports.findOne({ _id: reportId, status: "OPEN" });
   if (!report) throw new ChatServiceError(404, "Open report not found.");
   const now = new Date();
-  const status = action === "REMOVE_MESSAGE" ? "ACTIONED" : "DISMISSED";
-  const updated = await reports.updateOne({ _id: reportId, status: "OPEN" }, { $set: { status, action, moderatorId, moderationNote: note.trim(), moderatedAt: now } });
-  if (!updated.modifiedCount) throw new ChatServiceError(409, "This report was already reviewed by another moderator.");
+	const status = action === "DISMISS" ? "DISMISSED" : action === "ESCALATE" ? "ESCALATED" : "ACTIONED";
+	let restrictionId: string | undefined;
+	if (action === "WARN_USER" || action === "RESTRICT_USER") {
+		const message = await (await getCollection("Message")).findOne({ _id: report.messageId }, { projection: { userId: 1 } });
+		if (!message) throw new ChatServiceError(404, "Reported message no longer exists.");
+		restrictionId = randomUUID();
+		await (await getCollection("ChatRestriction")).insertOne({
+			_id: restrictionId,
+			userId: String(message.userId),
+			type: action === "WARN_USER" ? "WARNING" : "TEMPORARY_MESSAGING_RESTRICTION",
+			reason: note.trim(),
+			startsAt: now,
+			...(action === "RESTRICT_USER" ? { expiresAt: new Date(now.getTime() + restrictionHours * 60 * 60 * 1000) } : {}),
+			appliedBy: moderatorId,
+			appealStatus: "NONE",
+			status: "ACTIVE",
+			reviewHistory: [{ action, actorId: moderatorId, reason: note.trim(), createdAt: now }],
+			createdAt: now,
+		});
+	}
+	const moderationHistory = Array.isArray(report.moderationHistory) ? report.moderationHistory : [];
+	const updated = await reports.updateOne({ _id: reportId, status: "OPEN" }, {
+		$set: { status, action, moderatorId, moderationNote: note.trim(), moderatedAt: now, moderationHistory: [...moderationHistory, { action, moderatorId, reason: note.trim(), createdAt: now }], ...(restrictionId ? { restrictionId } : {}) },
+	});
+	if (!updated.modifiedCount) {
+		if (restrictionId) await (await getCollection("ChatRestriction")).deleteOne({ _id: restrictionId });
+		throw new ChatServiceError(409, "This report was already reviewed by another moderator.");
+	}
   if (action === "REMOVE_MESSAGE") {
     await (await getCollection("Message")).updateOne({ _id: report.messageId }, { $set: { moderationStatus: "REMOVED", removedAt: now, removedBy: moderatorId } });
   }
+	await recordChatAuditAction(moderatorId, `MESSAGE_REPORT_${action}`, "MESSAGE_REPORT", reportId, note);
   return { id: reportId, status, action, conversationId: String(report.conversationId), messageId: String(report.messageId) };
 }
 

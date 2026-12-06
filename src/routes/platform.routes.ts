@@ -7,6 +7,7 @@ import { adminActivities, adminOverview, adminUsers, dashboard, myCertificates, 
 import { archiveChallenge, createChallenge, getAdminChallengeStats, getAdminChallengeSubmissions, getAdminChallenges, getAllAdminChallengeSubmissions, getChallengeParticipants, reviewChallengeSubmission, updateChallenge } from "../controllers/challenge.controller";
 import { getAdminProjectActivities, getAdminProjectMemberships, getAdminProjectStats, getAdminProjects, listAdminProjectEvidence, reviewProject, reviewProjectEvidence, updateProjectMembership } from "../controllers/project.controller";
 import { getAdminFrontendPages, getPublicFrontendPages, setFrontendPageVisibility } from "../controllers/sitePage.controller";
+import { getAdminHomePage, getPublicHomePage, homePageContentSchema, publishHomePage, saveHomePageDraft } from "../controllers/homePage.controller";
 import { listAdminCertificates, reviewAdminCertificate } from "../controllers/certificate.controller";
 import { adminPointsTransactions, adminRewardSettings, myBadges, myRewards, publicBadges, updateAdminRewardSettings } from "../controllers/reward.controller";
 
@@ -59,6 +60,7 @@ const challengeUpdateInput = challengeInput.partial().refine((values) => Object.
 
 router.get("/summary", publicSummary);
 router.get("/site/pages", getPublicFrontendPages);
+router.get("/home-page", getPublicHomePage);
 router.get("/dashboard/me", auth, dashboard);
 router.get("/points/mine", auth, myRewards);
 router.get("/badges", publicBadges);
@@ -71,6 +73,9 @@ router.patch("/admin/rewards", auth, requireRole("ADMIN"), validate(z.object({ r
 router.get("/admin/points/transactions", auth, requireRole("ADMIN"), adminPointsTransactions);
 router.get("/admin/site-pages", auth, requireRole("ADMIN"), getAdminFrontendPages);
 router.patch("/admin/site-pages/:pageId", auth, requireRole("ADMIN"), validate(z.object({ visible: z.boolean() })), setFrontendPageVisibility);
+router.get("/admin/home-page", auth, requireRole("ADMIN"), getAdminHomePage);
+router.put("/admin/home-page/draft", auth, requireRole("ADMIN"), validate(homePageContentSchema), saveHomePageDraft);
+router.post("/admin/home-page/publish", auth, requireRole("ADMIN"), validate(z.object({})), publishHomePage);
 router.get("/admin/activities", auth, requireRole("ADMIN"), adminActivities);
 router.get("/admin/certificates", auth, requireRole("ADMIN"), listAdminCertificates);
 router.patch("/admin/certificates/:id/review", auth, requireRole("ADMIN"), validate(z.object({ decision: z.enum(["APPROVE", "REJECT"]), reviewNote: z.string().trim().max(1000).optional() })), reviewAdminCertificate);

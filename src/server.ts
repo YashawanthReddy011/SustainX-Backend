@@ -9,7 +9,7 @@ import { Server as SocketServer } from "socket.io";
 
 import { env } from "./config/env";
 import { ensureAuthIndexes, resolveTokenUser } from "./middleware/auth";
-import { ChatServiceError, consumeChatMessageRateLimit, ensureChatIndexes, getChatPresenceRecipientIds, getChatRoomForSocket, markSocketMessageDelivered, markSocketMessageRead, sendConversationMessage } from "./services/chat.service";
+import { ChatServiceError, consumeChatMessageRateLimit, ensureChatIndexes, getChatPresenceRecipientIds, getChatRoomForSocket, getChatSettings, markSocketMessageDelivered, markSocketMessageRead, sendConversationMessage } from "./services/chat.service";
 import { ensureAdminAuditIndex } from "./services/adminAudit.service";
 import { ensureDatabaseIndexes } from "./services/databaseIndexes.service";
 import { ensureRewardIndexes } from "./services/reward.service";
@@ -48,7 +48,7 @@ function logChatSocketFailure(event: string, userId: string, error: unknown) {
 const isDevelopmentLanOrigin = (origin: string): boolean => {
   try {
     const parsed = new URL(origin);
-    if (parsed.protocol !== "http:" || parsed.port !== "3000") return false;
+    if (parsed.protocol !== "http:" || !["3000", "3001"].includes(parsed.port)) return false;
 
     const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
     if (hostname === "localhost" || hostname === "::1") return true;
@@ -222,7 +222,8 @@ async function start() {
           const room = `conversation:${conversationId}`;
           if (!conversationId || !socket.rooms.has(room)) throw new ChatServiceError(403, "Join this conversation before sending a message.");
 
-          const rate = await consumeChatMessageRateLimit(user.id, 30, 60_000);
+          const settings = await getChatSettings();
+          const rate = await consumeChatMessageRateLimit(user.id, settings.messagesPerMinute, 60_000);
           if (!rate.allowed) throw new ChatServiceError(429, `You are sending messages too quickly. Try again in ${rate.retryAfterSeconds} seconds.`);
 
           const result = await sendConversationMessage(user.id, conversationId, content, attachmentId, clientMessageId);

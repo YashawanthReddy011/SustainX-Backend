@@ -7,6 +7,21 @@ import { rejectActivity, requestActivityChanges, verifyActivity } from "../servi
 import { getProjectProgress, updateProjectProgress } from "../services/projectMetrics.service";
 import { calculatePoints } from "../utils/points";
 
+interface ProjectMilestoneDocument extends Document {
+	_id: string;
+	projectId: string;
+	assignedTo?: string | string[] | null;
+	status?: string;
+	createdAt?: Date | string;
+}
+
+interface ProjectActivityDocument extends Document {
+	_id: string;
+	projectId?: string;
+	userId?: string;
+	createdAt?: Date | string;
+}
+
 const categories = ["Environment", "Education", "Community", "Health", "Technology", "Agriculture", "Water Conservation", "Energy", "Other"];
 const hidden = { deletedAt: { $exists: false }, isDeleted: { $ne: true } };
 const publicStatuses = ["PUBLISHED", "ACTIVE", "COMPLETED"];
@@ -128,7 +143,7 @@ export async function listProjects(req: Request, res: Response) {
 		const membershipIds = await (await getCollection("ProjectMembership")).distinct("projectId", { userId: req.user!.id, status: { $nin: ["REMOVED", "REJECTED"] } });
 		clauses.push({ $or: [{ ownerId: req.user!.id }, { _id: { $in: membershipIds } }, { memberIds: req.user!.id }] });
 	} else clauses.push(publicProjectClause() as Document);
-	if (process.env.NODE_ENV === "production" || !mine) clauses.push({ isDemo: { $ne: true } });
+	if (process.env.NODE_ENV === "production") clauses.push({ isDemo: { $ne: true } });
 
 	const requestedSdg = req.query.sdg ?? req.query.sdgId;
 	if (requestedSdg !== undefined) {
@@ -575,8 +590,8 @@ export async function getAdminProjectActivities(req: Request, res: Response) {
 	const project = await (await getCollection("Project")).findOne({ _id: projectId, ...hidden });
 	if (!project) return res.status(404).json({ error: "Project not found." });
 	const [tasks, rows] = await Promise.all([
-		(await getCollection("ProjectMilestone")).find({ projectId }).toArray(),
-		(await getCollection("Activity")).find({ projectId, isDemo: { $ne: true } }).toArray(),
+		(await getCollection<ProjectMilestoneDocument>("ProjectMilestone")).find({ projectId }).toArray(),
+		(await getCollection<ProjectActivityDocument>("Activity")).find({ projectId, isDemo: { $ne: true } }).toArray(),
 	]);
 	const userIds = [...new Set([...rows.map((row) => String(row.userId ?? "")), ...tasks.flatMap((task) => Array.isArray(task.assignedTo) ? task.assignedTo.map(String) : task.assignedTo ? [String(task.assignedTo)] : [])].filter(Boolean))];
 	const users = userIds.length ? await (await getCollection("User")).find({ _id: { $in: userIds } }, { projection: { name: 1, email: 1 } }).toArray() : [];
@@ -584,10 +599,11 @@ export async function getAdminProjectActivities(req: Request, res: Response) {
 	const taskItems = tasks.map((task) => {
 		const assignedIds = Array.isArray(task.assignedTo) ? task.assignedTo.map(String) : task.assignedTo ? [String(task.assignedTo)] : [];
 		const status = task.status === "COMPLETED" ? "VERIFIED" : task.status === "IN_PROGRESS" ? "IN_PROGRESS" : "TODO";
-		return { ...toApiDocument(task), projectId, recordType: "TASK", studentName: assignedIds.map((id) => byId.get(id)?.name ?? "SustainX member").join(", ") || "Not assigned", studentEmail: assignedIds.map((id) => byId.get(id)?.email ?? "").filter(Boolean).join(", "), assignedStudents: assignedIds.map((id) => byId.get(id)?.name ?? "SustainX member"), status };
+		return { ...toApiDocument(task), projectId, recordType: "TASK" as const, createdAt: task.createdAt ?? null, studentName: assignedIds.map((id) => byId.get(id)?.name ?? "SustainX member").join(", ") || "Not assigned", studentEmail: assignedIds.map((id) => byId.get(id)?.email ?? "").filter(Boolean).join(", "), assignedStudents: assignedIds.map((id) => byId.get(id)?.name ?? "SustainX member"), status };
 	});
-	const submittedItems = rows.map((row) => ({ ...toApiDocument(row), recordType: "SUBMISSION", studentName: byId.get(String(row.userId))?.name ?? "SustainX member", studentEmail: byId.get(String(row.userId))?.email ?? "" }));
-	return res.json([...taskItems, ...submittedItems].sort((left, right) => new Date(String(right.createdAt ?? 0)).getTime() - new Date(String(left.createdAt ?? 0)).getTime()).slice(0, 200));
+	const submittedItems = rows.map((row) => ({ ...toApiDocument(row), recordType: "SUBMISSION" as const, createdAt: row.createdAt ?? null, studentName: byId.get(String(row.userId))?.name ?? "SustainX member", studentEmail: byId.get(String(row.userId))?.email ?? "" }));
+	const feedItems = [...taskItems, ...submittedItems];
+	return res.json(feedItems.sort((left, right) => new Date(String(right.createdAt ?? 0)).getTime() - new Date(String(left.createdAt ?? 0)).getTime()).slice(0, 200));
 }
 
 export async function reviewProject(req: Request, res: Response) {

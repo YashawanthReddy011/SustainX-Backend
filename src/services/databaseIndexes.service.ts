@@ -27,6 +27,10 @@ export async function ensureDatabaseIndexes() {
 			collection.createIndex({ userId: 1, status: 1, joinedAt: -1 }, { name: "challenge_participation_user_status" }),
 			collection.createIndex({ challengeId: 1, status: 1, joinedAt: -1 }, { name: "challenge_participation_challenge_status" }),
 		])),
+		getCollection("ChallengeTaskProgress").then((collection) => Promise.all([
+			collection.createIndex({ challengeId: 1, userId: 1, taskId: 1 }, { unique: true, name: "challenge_task_progress_unique" }),
+			collection.createIndex({ userId: 1, updatedAt: -1 }, { name: "challenge_task_progress_user_updated" }),
+		])),
 		getCollection("Project").then((collection) => Promise.all([
 			collection.createIndex({ status: 1, visibility: 1, createdAt: -1 }, { name: "project_status_visibility_created" }),
 			collection.createIndex({ sdgNumbers: 1, status: 1, createdAt: -1 }, { name: "project_sdgs_status" }),
@@ -56,6 +60,28 @@ export async function ensureDatabaseIndexes() {
 			collection.createIndex({ createdBy: 1, createdAt: -1 }, { name: "report_owner_created" }),
 			collection.createIndex({ geoPoint: "2dsphere" }, { name: "report_location_2dsphere" }),
 			collection.createIndex({ sdgNumbers: 1, status: 1, createdAt: -1 }, { name: "report_sdgs_status" }),
+		])),
+		getCollection("ReportCategory").then((collection) => Promise.all([
+			collection.createIndex({ slug: 1 }, { unique: true, name: "report_category_slug_unique" }),
+			collection.createIndex({ active: 1, name: 1 }, { name: "report_category_active_name" }),
+		])),
+		getCollection("ReportUpdate").then((collection) => Promise.all([
+			collection.createIndex({ reportId: 1, createdAt: 1 }, { name: "report_update_timeline" }),
+			collection.createIndex({ reportId: 1, isPublic: 1, createdAt: 1 }, { name: "report_update_public_timeline" }),
+		])),
+		getCollection("CommunityActivity").then((collection) => Promise.all([
+			collection.createIndex({ status: 1, eventDate: 1 }, { name: "community_activity_public_schedule" }),
+			collection.createIndex({ createdBy: 1, updatedAt: -1 }, { name: "community_activity_owner_updated" }),
+			collection.createIndex({ sdgNumbers: 1, status: 1 }, { name: "community_activity_sdgs" }),
+		])),
+		getCollection("ActivityRegistration").then((collection) => Promise.all([
+			collection.createIndex({ activityId: 1, studentId: 1 }, { unique: true, name: "community_activity_registration_unique" }),
+			collection.createIndex({ studentId: 1, status: 1, registeredAt: -1 }, { name: "community_activity_registration_student" }),
+			collection.createIndex({ activityId: 1, status: 1, registeredAt: -1 }, { name: "community_activity_registration_activity" }),
+		])),
+		getCollection("ActivityEvidence").then((collection) => Promise.all([
+			collection.createIndex({ registrationId: 1, createdAt: -1 }, { name: "community_activity_evidence_registration" }),
+			collection.createIndex({ status: 1, createdAt: 1 }, { name: "community_activity_evidence_review" }),
 		])),
 		getCollection("Notification").then((collection) => collection.createIndex({ userId: 1, createdAt: -1 }, { name: "notification_user_created" })),
 		getCollection("Certificate").then((collection) => collection.createIndex({ userId: 1, issuedAt: -1 }, { name: "certificate_user_issued" })),

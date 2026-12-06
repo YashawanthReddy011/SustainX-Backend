@@ -23,8 +23,10 @@ import sdgRoutes from "./routes/sdg.routes";
 import platformRoutes from "./routes/platform.routes";
 import chatRoutes from "./routes/chat.routes";
 import environmentalRoutes from "./routes/environmental.routes";
+import ecoGuardRoutes from "./routes/ecoguard.routes";
 import apiV1Routes from "./routes/v1.routes";
 import { ensureEnvironmentalIndexes } from "./controllers/environmental.controller";
+import { ensureEcoGuardMonitoringIndexes } from "./controllers/ecoguardMonitoring.controller";
 import { challenges, projects, reports } from "./routes/community.routes";
 import { errorHandler } from "./middleware/error";
 import { closeMongoDB, connectToMongoDB } from "./config/db";
@@ -46,7 +48,7 @@ function logChatSocketFailure(event: string, userId: string, error: unknown) {
 const isDevelopmentLanOrigin = (origin: string): boolean => {
   try {
     const parsed = new URL(origin);
-    if (parsed.protocol !== "http:" || !["3000", "3001"].includes(parsed.port)) return false;
+    if (parsed.protocol !== "http:" || parsed.port !== "3000") return false;
 
     const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
     if (hostname === "localhost" || hostname === "::1") return true;
@@ -110,6 +112,7 @@ app.use("/api/projects", projects);
 app.use("/api/reports", reports);
 app.use("/api/chat", chatRoutes);
 app.use("/api/environmental", environmentalRoutes);
+app.use("/api", ecoGuardRoutes);
 app.use("/api", platformRoutes);
 
 app.use(errorHandler);
@@ -120,6 +123,8 @@ async function start() {
     cors: { origin: corsOrigin, credentials: true },
   });
   app.set("io", io);
+	const sdgPublicNamespace = io.of("/public");
+	app.set("sdgPublicNamespace", sdgPublicNamespace);
 
   io.use((socket, next) => {
     void (async () => {
@@ -353,6 +358,7 @@ async function start() {
       await ensureChatIndexes();
       await ensureAdminAuditIndex();
       await ensureEnvironmentalIndexes();
+      await ensureEcoGuardMonitoringIndexes();
       await ensureDatabaseIndexes();
       await ensureRewardIndexes();
       await markKnownDemoFixtures();

@@ -363,7 +363,10 @@ export async function toggleReportUpvote(req: Request, res: Response) {
 
 export async function listMine(req: Request, res: Response) {
   const activities = await (await getCollection("Activity")).find({ userId: req.user!.id }).sort({ createdAt: -1 }).toArray();
-  const sdgs = await (await getCollection("Sdg")).find().toArray();
+  const sdgs = await (await getCollection("Sdg")).find(
+    { isActive: { $ne: false }, status: { $ne: "ARCHIVED" }, $or: [{ publishedAt: { $ne: null } }, { status: "PUBLISHED" }] },
+    { projection: { _id: 1, name: 1, shortName: 1, description: 1, longDescription: 1, color: 1, category: 1, targetCount: 1 } },
+  ).toArray();
   const sdgById = new Map(sdgs.map((sdg) => [sdg._id, toApiDocument(sdg)]));
   const challenges = await (await getCollection("Challenge")).find().toArray();
   const challengeById = new Map(challenges.map((challenge) => [challenge._id, toApiDocument(challenge)]));

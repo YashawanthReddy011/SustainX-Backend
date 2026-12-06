@@ -15,15 +15,24 @@ import sdgRoutes from "./sdg.routes";
 import platformRoutes from "./platform.routes";
 import chatRoutes from "./chat.routes";
 import environmentalRoutes from "./environmental.routes";
+import communityActivityRoutes from "./communityActivity.routes";
 import { challenges, projects, reports } from "./community.routes";
 
 const router = Router();
 router.use(apiV1Response);
+const activityEvidenceUrl = z.string().url().refine((value) => {
+	try { return ["http:", "https:"].includes(new URL(value).protocol); }
+	catch { return false; }
+}, "URL must use HTTP or HTTPS.");
 const activitySubmissionSchema = z.object({
 	title: z.string().min(3).max(120),
 	description: z.string().min(10).max(2000),
 	location: z.string().min(2).max(180),
-	evidenceUrl: z.string().url().optional().or(z.literal("")),
+	evidenceUrl: activityEvidenceUrl.optional().or(z.literal("")),
+	evidenceUrls: z.array(activityEvidenceUrl).max(5).optional(),
+	measurableResult: z.string().trim().max(1000).optional(),
+	completionDate: z.string().datetime().optional(),
+	completedTaskIds: z.array(z.string().trim().min(1).max(100)).max(30).optional(),
 	quantity: z.number().int().positive(),
 	sdgId: z.number().int().min(1).max(17),
 	challengeId: z.string().optional(),
@@ -42,6 +51,7 @@ router.use("/challenges", challenges);
 router.use("/projects", projects);
 router.use("/community/reports", reports);
 router.use("/reports", reports);
+router.use("/community/activities", communityActivityRoutes);
 router.use("/activities", activityRoutes);
 
 const users = Router();

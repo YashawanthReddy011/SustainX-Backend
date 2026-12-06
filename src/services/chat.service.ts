@@ -98,7 +98,7 @@ export async function openCommunityConversation(userId: string) {
 
 export async function openSdgConversation(userId: string, sdgNumber: number) {
   if (!Number.isInteger(sdgNumber) || sdgNumber < 1 || sdgNumber > 17) throw new ChatServiceError(400, "Choose an SDG from 1 to 17.");
-  const sdg = await (await getCollection("Sdg")).findOne({ _id: sdgNumber, isActive: { $ne: false } }, { projection: { name: 1 } });
+  const sdg = await (await getCollection("Sdg")).findOne({ _id: sdgNumber, isActive: { $ne: false }, status: { $ne: "ARCHIVED" }, $or: [{ publishedAt: { $ne: null } }, { status: "PUBLISHED" }] }, { projection: { name: 1 } });
   if (!sdg) throw new ChatServiceError(404, "SDG not found.");
   const contextKey = `SDG:${sdgNumber}`;
   const conversations = await getCollection("Conversation");

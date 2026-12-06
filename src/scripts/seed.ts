@@ -27,23 +27,28 @@ async function main() {
   await connectToMongoDB();
   await ensureAuthIndexes();
   const collection = await getCollection("Sdg");
+	const seededAt = new Date();
 
   for (const sdg of sdgs) {
     await collection.updateOne(
       { _id: sdg.id },
       {
-        $set: {
+		$setOnInsert: {
           name: sdg.title,
           shortName: sdg.code,
           description: sdg.description ?? sdg.shortDescription,
+			longDescription: sdg.shortDescription,
           color: sdg.color ?? "#0f5132",
           actions: sdgDetails[sdg.id]?.actions ?? ["Learn about this goal", "Plan a local activity", "Share the results with your community"],
           number: sdg.id,
           isActive: true,
           category: sdg.category,
           targetCount: sdg.targetCount,
+			status: "PUBLISHED",
+			publishedAt: seededAt,
+			createdAt: seededAt,
+			updatedAt: seededAt,
         },
-        $unset: { targets: "" },
       },
       { upsert: true }
     );

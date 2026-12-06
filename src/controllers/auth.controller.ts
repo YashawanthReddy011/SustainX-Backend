@@ -8,7 +8,7 @@ import { signToken } from "../utils/jwt";
 import { getRequestToken, resolveTokenUser, revokeToken } from "../middleware/auth";
 import { clearSessionCookie, setSessionCookie } from "../utils/sessionCookie";
 import { recordAdminAction } from "../services/adminAudit.service";
-import { matchesPortalAccessKey, roleForLoginPortal, type LoginPortal } from "../utils/portalAccess";
+import { matchesPortalAccessKey, type LoginPortal } from "../utils/portalAccess";
 import {
   createPasswordResetOtp,
   hashPasswordResetOtp,
@@ -81,21 +81,17 @@ export async function login(req: Request, res: Response) {
   }
   if (user.status === "SUSPENDED") return res.status(403).json({ error: "This account is disabled." });
   const loginPortal = portal;
-  if (user.role !== roleForLoginPortal(loginPortal)) {
-    if ((loginPortal === "STUDENT" || loginPortal === "COMMUNITY") && user.role === "ADMIN") {
-      return res.status(403).json({ error: "This is an Admin account. Select Admin to continue to the Admin Portal." });
-    }
-    if (loginPortal === "ADMIN" && user.role !== "ADMIN") {
-      return res.status(403).json({ error: "This account is not an Admin account. Admin accounts must be provisioned through the authorized Admin setup." });
-    }
-    if ((loginPortal === "STUDENT" || loginPortal === "COMMUNITY") && (user.role === "STUDENT" || user.role === "COMMUNITY")) {
-      const registeredType = user.role === "COMMUNITY" ? "Public / Community" : "Student";
-      return res.status(403).json({
-        error: `This account is registered as ${registeredType}. Select that account type to continue.`,
-        registeredAccountType: user.role,
-      });
-    }
-    return res.status(403).json({ error: "These credentials do not match the selected portal." });
+	// Student and Community are both non-admin entry points. Keep the saved
+	// account role authoritative instead of rejecting an otherwise valid login
+	// because the selector was set to the other non-admin option.
+	if (loginPortal === "ADMIN" && user.role !== "ADMIN") {
+		return res.status(403).json({ error: "This account is not an Admin account. Admin accounts must be provisioned through the authorized Admin setup." });
+	}
+	if ((loginPortal === "STUDENT" || loginPortal === "COMMUNITY") && user.role === "ADMIN") {
+		return res.status(403).json({ error: "This is an Admin account. Select Admin to continue to the Admin Portal." });
+	}
+	if (loginPortal !== "ADMIN" && user.role !== "STUDENT" && user.role !== "COMMUNITY") {
+		return res.status(403).json({ error: "These credentials do not match a supported account type." });
   }
   if (!matchesPortalAccessKey(loginPortal, String(req.body.accessKey ?? ""))) {
     return res.status(403).json({ error: "The access key is invalid or not configured for this portal." });
@@ -261,6 +257,9 @@ export async function me(req: Request, res: Response) {
 }
 
 export async function createAdminAccount(req: Request, res: Response) {
+	if (req.body.role === "ADMIN") {
+		return res.status(403).json({ error: "Only the single initial administrator can be provisioned through authorized Admin setup." });
+	}
   const email = String(req.body.email).trim().toLowerCase();
   const users = await getCollection("User");
   if (await users.findOne({ email }, { projection: { _id: 1 } })) {

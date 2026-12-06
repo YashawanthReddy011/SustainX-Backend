@@ -4,6 +4,7 @@ import { getApiPagination, setApiPaginationTotal } from "../middleware/apiV1";
 import { verifyActivity, rejectActivity } from "../services/impact.service";
 import { getRecentAdminActions, recordAdminAction } from "../services/adminAudit.service";
 import { activeChallengeFilter, publishedProjectFilter } from "../services/impactMetrics.service";
+import { getProjectProgress } from "../services/projectMetrics.service";
 import { getUserRewards } from "../services/reward.service";
 import { ADMIN_PERMISSIONS } from "../utils/adminPermissions";
 import type { Role } from "../types";
@@ -113,6 +114,12 @@ export async function publicSummary(_req: Request, res: Response) {
 
 export async function dashboard(req: Request, res: Response) {
   const userId = req.user!.id;
+  const [challengeParticipationRows, legacyChallengeIds] = await Promise.all([
+    (await getCollection("ChallengeParticipation")).find({ userId, status: { $ne: "WITHDRAWN" } }, { projection: { challengeId: 1, status: 1, progress: 1 } }).toArray(),
+    (await getCollection("Challenge")).distinct("_id", { joinedUserIds: userId }),
+  ]);
+  const joinedChallengeIds = [...new Set([...challengeParticipationRows.map((row) => String(row.challengeId)), ...legacyChallengeIds.map(String)])];
+  const participationByChallenge = new Map(challengeParticipationRows.map((row) => [String(row.challengeId), row]));
   const [user, activities, notifications, certificates, projects, joinedChallenges, userReports, environmentalRecords, ecoSubmissions] = await Promise.all([
     (await getCollection("User")).findOne({ _id: userId }, { projection: { name: 1, email: 1, role: 1, impactPoints: 1, emailVerified: 1 } }),
     (await getCollection("Activity")).find({ userId }).sort({ createdAt: -1 }).toArray(),
@@ -122,7 +129,7 @@ export async function dashboard(req: Request, res: Response) {
       const projectIds = await (await getCollection("ProjectMembership")).distinct("projectId", { userId, status: { $in: ["PENDING", "APPROVED"] } });
       return (await getCollection("Project")).find({ $or: [{ ownerId: userId }, { memberIds: userId }, { _id: { $in: projectIds } }] }).sort({ updatedAt: -1, createdAt: -1 }).toArray();
     })(),
-    (await getCollection("Challenge")).find({ joinedUserIds: userId }).sort({ createdAt: -1 }).toArray(),
+    joinedChallengeIds.length ? (await getCollection("Challenge")).find({ _id: { $in: joinedChallengeIds }, deletedAt: { $exists: false }, isDeleted: { $ne: true } }).sort({ updatedAt: -1, createdAt: -1 }).toArray() : Promise.resolve([]),
     (await getCollection("CommunityReport")).find({ createdBy: userId }).sort({ createdAt: -1 }).toArray(),
     (await getCollection("environmentalActivities")).find({ userId }).sort({ verifiedAt: -1 }).toArray(),
     (await getCollection("activitySubmissions")).find({ userId }).sort({ submittedAt: -1 }).limit(50).toArray(),
@@ -173,11 +180,11 @@ export async function dashboard(req: Request, res: Response) {
     reportMonthly.set(key, (reportMonthly.get(key) ?? 0) + 1);
   }
   const [sdgs, leaderboardUsers, usersAbove, challengeRecommendations, completedChallenges] = await Promise.all([
-    (await getCollection("Sdg")).find().toArray(),
+    (await getCollection("Sdg")).find({ isActive: { $ne: false }, status: { $ne: "ARCHIVED" }, $or: [{ publishedAt: { $ne: null } }, { status: "PUBLISHED" }] }).toArray(),
     (await getCollection("User")).find({ status: "ACTIVE", emailVerified: true }, { projection: { name: 1, impactPoints: 1 } }).sort({ impactPoints: -1, createdAt: 1 }).limit(5).toArray(),
     (await getCollection("User")).countDocuments({ status: "ACTIVE", emailVerified: true, impactPoints: { $gt: Number(user?.impactPoints ?? 0) } }),
-    (await getCollection("Challenge")).find({ ...activeChallengeFilter(), joinedUserIds: { $ne: userId } }, { projection: { title: 1, difficulty: 1, points: 1, participants: 1, sdgNumbers: 1, createdAt: 1 } }).sort({ participants: -1, createdAt: -1 }).limit(4).toArray(),
-    (await getCollection("ChallengeParticipation")).countDocuments({ userId, status: "COMPLETED" }),
+    (await getCollection("Challenge")).find({ ...activeChallengeFilter(), _id: { $nin: joinedChallengeIds } }, { projection: { title: 1, difficulty: 1, points: 1, participants: 1, sdgNumbers: 1, createdAt: 1 } }).sort({ participants: -1, createdAt: -1 }).limit(4).toArray(),
+    challengeParticipationRows.filter((row) => row.status === "COMPLETED").length,
   ]);
   const userData = user ? toApiDocument(user) : null;
   const rewards = await getUserRewards(userId);
@@ -191,7 +198,7 @@ export async function dashboard(req: Request, res: Response) {
       totalActivities: activities.length,
       verifiedActivities: verified.length,
       approvedActivities: verified.length + environmentalRecords.length,
-      pendingSubmissions: activities.filter((item) => item.status === "PENDING").length + ecoSubmissions.filter((item) => item.status === "PENDING").length,
+      pendingSubmissions: activities.filter((item) => item.status === "PENDING" || item.status === "NEEDS_INFO").length + ecoSubmissions.filter((item) => item.status === "PENDING").length,
       totalPoints: Number(user?.impactPoints ?? 0),
       projects: projects.length,
       activeProjects: projects.filter((project) => ["ACTIVE", "PUBLISHED"].includes(String(project.status))).length,
@@ -211,22 +218,23 @@ export async function dashboard(req: Request, res: Response) {
     activityGrowth: monthKeys.map(({ key, month }) => ({ month, activities: monthly.get(key) ?? 0 })),
     sdgImpact: sdgs.filter((sdg) => bySdg.has(sdg._id)).map((sdg) => ({ name: `SDG ${sdg._id}`, value: bySdg.get(sdg._id) ?? 0 })),
     joinedChallenges: joinedChallenges.slice(0, 12).map((challenge) => ({
-      id: String(challenge._id), title: challenge.title, status: challenge.status ?? "ACTIVE",
-      points: Number(challenge.points ?? 0), participants: Array.isArray(challenge.joinedUserIds) ? challenge.joinedUserIds.length : 0,
+      id: String(challenge._id), title: challenge.title, status: participationByChallenge.get(String(challenge._id))?.status ?? challenge.status ?? "JOINED",
+      points: Number(challenge.points ?? 0), participants: Number(challenge.participants ?? 0),
+      progress: Math.max(0, Math.min(100, Number(participationByChallenge.get(String(challenge._id))?.progress ?? 0))),
     })),
     recommendedSdgs,
     recommendedChallenges: challengeRecommendations.map((challenge) => ({
 		id: String(challenge._id), title: String(challenge.title ?? "Challenge"), difficulty: String(challenge.difficulty ?? "Medium"),
 		points: Number(challenge.points ?? 0), participants: Number(challenge.participants ?? 0), sdgNumbers: Array.isArray(challenge.sdgNumbers) ? challenge.sdgNumbers : [],
 	})),
-    projectProgress: projects.slice(0, 12).map((project) => {
-      const milestones = Array.isArray(project.milestones) ? project.milestones : [];
+    projectProgress: await Promise.all(projects.slice(0, 12).map(async (project) => {
+      const progress = await getProjectProgress(String(project._id));
       return {
         id: String(project._id), title: project.title, status: project.status ?? "ACTIVE",
-        progress: Number(project.progress ?? 0), milestones: milestones.length,
-        completedMilestones: milestones.filter((milestone: { status?: string }) => milestone.status === "COMPLETED").length,
+        progress: Number(progress.progress), milestones: progress.total,
+        completedMilestones: progress.completed,
       };
-    }),
+    })),
     environmentalImpact: {
       ...environmentalTotals,
       verifiedSubmissions: environmentalRecords.length,
@@ -439,8 +447,8 @@ export async function adminActivities(req: Request, res: Response) {
 export async function reviewActivity(req: Request, res: Response) {
   const id = String(req.params.id);
   const activity = req.body.status === "VERIFIED"
-    ? await verifyActivity(id, req.body.reviewNote)
-    : await rejectActivity(id, req.body.reviewNote);
+    ? await verifyActivity(id, req.body.reviewNote, req.user!.id)
+    : await rejectActivity(id, req.body.reviewNote, req.user!.id);
   if (!activity) return res.status(404).json({ error: "Activity not found" });
   await recordAdminAction(req.user!.id, `ACTIVITY_${req.body.status}`, "ACTIVITY", id, `${activity.title} was ${req.body.status.toLowerCase()}.`);
   return res.json(activity);
@@ -468,6 +476,9 @@ export async function updateAdminUser(req: Request, res: Response) {
 
 	const role = (req.body.role ?? user.role) as Role;
 	const status = String(req.body.status ?? user.status ?? "ACTIVE");
+	if (role === "ADMIN" && user.role !== "ADMIN") {
+		return res.status(409).json({ error: "Only one administrator account is allowed. Admin roles can only be provisioned by the one-time authorized setup." });
+	}
 	if (String(user._id) === req.user!.id && (role !== "ADMIN" || status !== "ACTIVE")) {
 		return res.status(400).json({ error: "You cannot remove your own administrator access or suspend your account." });
 	}

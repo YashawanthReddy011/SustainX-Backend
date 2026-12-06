@@ -2,19 +2,25 @@ import { Router } from "express";
 import { z } from "zod";
 import { auth, optionalAuth, requireRole } from "../middleware/auth";
 import { validate } from "../middleware/validate";
-import { getChallenge, getChallengeStats, joinChallenge, listChallenges, withdrawChallenge } from "../controllers/challenge.controller";
+import { getChallenge, getChallengeStats, joinChallenge, listChallenges, resubmitChallengeSubmission, updateChallengeTaskProgress, withdrawChallenge } from "../controllers/challenge.controller";
 import { addProjectDiscussion, addProjectMilestone, createProject, deleteProject, getProject, getProjectMembers, getProjectStats, inviteProjectMember, joinProject, listProjects, removeProjectMember, submitProjectEvidence, updateProject, updateProjectMembership, updateProjectMilestone } from "../controllers/project.controller";
-import { addReportComment, createReport, getCommunityReportStats, getReport, listAdminReports, listMyReports, listReports, toggleReportUpvote, updateReportStatus, COMMUNITY_REPORT_CATEGORIES } from "../controllers/communityReport.controller";
+import { addReporterInformation, addReportComment, createReport, createReportCategory, getCommunityReportStats, getReport, listAdminReports, listMyReports, listReportCategories, listReports, reopenReport, toggleReportUpvote, updateReportCategory, updateReportLifecycle } from "../controllers/communityReport.controller";
 
 const challenges = Router();
+const challengeEvidenceUrl = z.string().url().refine((value) => {
+	try { return ["http:", "https:"].includes(new URL(value).protocol); }
+	catch { return false; }
+}, "URL must use HTTP or HTTPS.");
 challenges.get("/stats", optionalAuth, getChallengeStats);
 challenges.get("/", optionalAuth, listChallenges);
 challenges.get("/:id", optionalAuth, getChallenge);
-challenges.post("/:id/join", auth, joinChallenge);
-challenges.post("/:id/withdraw", auth, withdrawChallenge);
+challenges.post("/:id/join", auth, requireRole("STUDENT"), joinChallenge);
+challenges.post("/:id/withdraw", auth, requireRole("STUDENT"), withdrawChallenge);
+challenges.patch("/:id/tasks/:taskId", auth, requireRole("STUDENT"), validate(z.object({ completed: z.boolean(), description: z.string().trim().max(2000).optional(), evidenceUrls: z.array(challengeEvidenceUrl).max(5).optional() })), updateChallengeTaskProgress);
+challenges.patch("/:id/submissions/:submissionId", auth, requireRole("STUDENT"), validate(z.object({ title: z.string().trim().min(3).max(120), description: z.string().trim().min(10).max(2000), location: z.string().trim().min(2).max(180).optional(), evidenceUrl: challengeEvidenceUrl.optional().or(z.literal("")), evidenceUrls: z.array(challengeEvidenceUrl).max(5).optional(), measurableResult: z.string().trim().max(1000).optional(), completionDate: z.string().datetime().optional(), quantity: z.number().int().min(1).max(100000).optional() })), resubmitChallengeSubmission);
 
 const projects = Router();
-const projectCategories = ["Environment", "Education", "Community", "Health", "Technology", "Agriculture", "Water Conservation", "Other"] as const;
+const projectCategories = ["Environment", "Education", "Community", "Health", "Technology", "Agriculture", "Water Conservation", "Energy", "Other"] as const;
 const projectSdgNumbers = z.array(z.number().int().min(1).max(17)).min(1).max(17).refine((values) => new Set(values).size === values.length, "Choose unique SDGs.");
 const projectInput = z.object({
 	title: z.string().trim().min(3).max(150),
@@ -54,14 +60,20 @@ projects.post("/:id/discussions", auth, validate(z.object({ message: z.string().
 
 const reports = Router();
 const reportSdgNumbers = z.array(z.number().int().min(1).max(17)).max(17).refine((values) => new Set(values).size === values.length, "SDG numbers must be unique.");
-reports.get("/stats", getCommunityReportStats);
+reports.get("/stats", optionalAuth, getCommunityReportStats);
+reports.get("/categories", optionalAuth, listReportCategories);
+reports.get("/admin/categories", auth, requireRole("ADMIN"), listReportCategories);
+reports.post("/admin/categories", auth, requireRole("ADMIN"), validate(z.object({ name: z.string().trim().min(2).max(100), description: z.string().trim().max(500).optional(), icon: z.string().trim().max(40).optional(), relatedSdgNumbers: reportSdgNumbers.optional(), active: z.boolean().optional() })), createReportCategory);
+reports.patch("/admin/categories/:id", auth, requireRole("ADMIN"), validate(z.object({ name: z.string().trim().min(2).max(100).optional(), description: z.string().trim().max(500).optional(), icon: z.string().trim().max(40).optional(), relatedSdgNumbers: reportSdgNumbers.optional(), active: z.boolean().optional() }).refine((value) => Object.keys(value).length > 0, "Provide category fields to update.")), updateReportCategory);
 reports.get("/admin", auth, requireRole("ADMIN"), listAdminReports);
 reports.get("/mine", auth, listMyReports);
 reports.get("/", optionalAuth, listReports);
 reports.get("/:id", optionalAuth, getReport);
-reports.post("/", auth, validate(z.object({ title: z.string().trim().min(5).max(140), description: z.string().trim().min(10).max(2000), category: z.enum(COMMUNITY_REPORT_CATEGORIES), location: z.string().trim().min(2).max(180), latitude: z.number().min(-90).max(90).optional(), longitude: z.number().min(-180).max(180).optional(), imageUrls: z.array(z.string().url()).max(5).optional(), sdgNumbers: reportSdgNumbers.optional() }).refine((data) => (data.latitude === undefined) === (data.longitude === undefined), { message: "Latitude and longitude must be provided together" })), createReport);
+reports.post("/", auth, validate(z.object({ title: z.string().trim().min(5).max(140), description: z.string().trim().min(10).max(2000), category: z.string().trim().min(2).max(100), priority: z.enum(["LOW", "MEDIUM", "HIGH", "URGENT"]).default("MEDIUM"), location: z.string().trim().min(2).max(180), latitude: z.number().min(-90).max(90).optional(), longitude: z.number().min(-180).max(180).optional(), imageUrls: z.array(z.string().url()).max(5).optional(), sdgNumbers: reportSdgNumbers.optional() }).refine((data) => (data.latitude === undefined) === (data.longitude === undefined), { message: "Latitude and longitude must be provided together" })), createReport);
+reports.patch("/:id/info", auth, validate(z.object({ description: z.string().trim().min(10).max(2000), addedInformation: z.string().trim().min(5).max(1500) })), addReporterInformation);
 reports.post("/:id/comments", auth, validate(z.object({ message: z.string().trim().min(1).max(1000) })), addReportComment);
 reports.post("/:id/upvote", auth, toggleReportUpvote);
-reports.patch("/:id/status", auth, requireRole("ADMIN"), validate(z.object({ status: z.enum(["UNDER_REVIEW", "INVESTIGATING", "RESOLVED", "REJECTED"]), reviewNote: z.string().trim().max(1000).optional(), resolutionDetails: z.string().trim().max(2000).optional(), resolutionEvidenceUrl: z.string().url().optional().or(z.literal("")) }).refine((data) => data.status !== "RESOLVED" || (data.resolutionDetails?.trim().length ?? 0) >= 10, { message: "Add resolution details before resolving a report.", path: ["resolutionDetails"] }).refine((data) => data.status !== "REJECTED" || (data.reviewNote?.trim().length ?? 0) >= 5, { message: "Add a reason before rejecting a report.", path: ["reviewNote"] })), updateReportStatus);
+reports.patch("/:id/status", auth, requireRole("ADMIN"), validate(z.object({ status: z.enum(["PENDING_REVIEW", "NEEDS_INFO", "APPROVED", "UNDER_INVESTIGATION", "RESOLVED", "REJECTED"]), reviewNote: z.string().trim().max(1000).optional(), publicUpdate: z.string().trim().max(2000).optional(), publicUpdateVisible: z.boolean().optional(), assignedTeam: z.string().trim().max(120).optional(), assignedToName: z.string().trim().max(120).optional(), publicLocation: z.string().trim().max(180).optional(), relatedProjectIds: z.array(z.string().trim().min(1).max(120)).max(50).optional(), relatedChallengeIds: z.array(z.string().trim().min(1).max(120)).max(50).optional(), resolutionDetails: z.string().trim().max(2000).optional(), resolutionVerificationReason: z.string().trim().max(1000).optional(), resolutionEvidenceUrl: z.string().url().optional().or(z.literal("")), resolutionEvidencePublic: z.boolean().optional() })), updateReportLifecycle);
+reports.patch("/:id/reopen", auth, requireRole("ADMIN"), validate(z.object({ reason: z.string().trim().min(5).max(1000) })), reopenReport);
 
 export { challenges, projects, reports };

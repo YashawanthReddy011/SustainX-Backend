@@ -11,13 +11,24 @@ export async function ensureOfficialSdgs() {
 			name: sdg.title,
 			shortName: sdg.code,
 			description: sdg.shortDescription,
+			longDescription: sdg.shortDescription,
 			color: sdg.color,
 			number: sdg.id,
 			category: sdg.category,
 			targetCount: sdg.targetCount,
+			actions: [],
+			status: "PUBLISHED",
 			isActive: true,
+			publishedAt: now,
 			createdAt: now,
+			updatedAt: now,
 		} },
 		{ upsert: true },
 	)));
+	// Existing deployments already have the 17 official documents. Treat those
+	// legacy records as published once, without replacing any saved content.
+	await collection.updateMany(
+		{ status: { $exists: false } },
+		{ $set: { status: "PUBLISHED", publishedAt: now, updatedAt: now } },
+	);
 }

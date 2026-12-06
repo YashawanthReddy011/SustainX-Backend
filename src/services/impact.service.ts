@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { getCollection, getMongoClient, toApiDocument } from "../config/db";
+import { updateProjectProgress } from "./projectMetrics.service";
 import { activityRewardPoints, awardPointsInTransaction, getRewardRules } from "./reward.service";
 
 export async function verifyActivity(
   activityId: string,
-  reviewNote?: string
+  reviewNote?: string,
+  reviewedBy?: string,
 ) {
   const activities = await getCollection("Activity");
   const activity = await activities.findOne({ _id: activityId });
@@ -14,6 +16,7 @@ export async function verifyActivity(
   }
 
   if (activity.status === "VERIFIED") {
+		if (activity.projectId) await updateProjectProgress(String(activity.projectId));
     return activity;
   }
 
@@ -35,7 +38,10 @@ export async function verifyActivity(
       const points = activityRewardPoints(Number(current.quantity ?? 1), rules);
       const update = await activities.updateOne(
         { _id: activityId, status: { $ne: "VERIFIED" } },
-        { $set: { status: "VERIFIED", points, reviewedAt: now, reviewNote: reviewNote ?? null } },
+        {
+          $set: { status: "VERIFIED", points, reviewedAt: now, reviewNote: reviewNote ?? null },
+          $push: { reviewHistory: { status: "VERIFIED", note: reviewNote ?? "", ...(reviewedBy ? { reviewedBy } : {}), createdAt: now } },
+        },
         { session }
       );
       if (update.modifiedCount === 0) {
@@ -62,9 +68,9 @@ export async function verifyActivity(
 					{ session },
 				);
 				if (progress >= 100 && participation?.status !== "COMPLETED") {
-					const challengePoints = Number(challenge?.points);
+					const configuredChallengePoints = challenge?.points == null ? null : Number(challenge.points);
 					await awardPointsInTransaction({
-						userId: String(current.userId), points: Number.isFinite(challengePoints) && challengePoints > 0 ? challengePoints : rules.challengeCompletion,
+						userId: String(current.userId), points: configuredChallengePoints !== null && Number.isFinite(configuredChallengePoints) && configuredChallengePoints >= 0 ? configuredChallengePoints : rules.challengeCompletion,
 						reason: `Completed challenge: ${String(challenge?.title ?? current.challengeId)}`,
 						sourceType: "CHALLENGE_COMPLETED", sourceId: String(current.challengeId), session,
 					});
@@ -106,19 +112,46 @@ export async function verifyActivity(
     await session.endSession();
   }
 
+  if (activity.projectId) await updateProjectProgress(String(activity.projectId));
   return result;
 }
 
 export async function rejectActivity(
   activityId: string,
-  reviewNote?: string
+  reviewNote?: string,
+  reviewedBy?: string,
 ) {
   const activities = await getCollection("Activity");
+  const reviewedAt = new Date();
   const update = await activities.updateOne(
     { _id: activityId },
-    { $set: { status: "REJECTED", reviewedAt: new Date(), reviewNote: reviewNote ?? null } }
+    {
+      $set: { status: "REJECTED", reviewedAt, reviewNote: reviewNote ?? null },
+      $push: { reviewHistory: { status: "REJECTED", note: reviewNote ?? "", ...(reviewedBy ? { reviewedBy } : {}), createdAt: reviewedAt } },
+    }
   );
   if (update.matchedCount === 0) throw new Error("Activity not found");
   const activity = await activities.findOne({ _id: activityId });
+  if (activity?.projectId) await updateProjectProgress(String(activity.projectId));
+  return activity ? toApiDocument(activity) : null;
+}
+
+export async function requestActivityChanges(
+  activityId: string,
+  reviewNote?: string,
+  reviewedBy?: string,
+) {
+  const activities = await getCollection("Activity");
+  const reviewedAt = new Date();
+  const update = await activities.updateOne(
+    { _id: activityId, status: { $ne: "VERIFIED" } },
+    {
+      $set: { status: "NEEDS_INFO", reviewedAt, reviewNote: reviewNote ?? null },
+      $push: { reviewHistory: { status: "NEEDS_INFO", note: reviewNote ?? "", ...(reviewedBy ? { reviewedBy } : {}), createdAt: reviewedAt } },
+    }
+  );
+  if (update.matchedCount === 0) throw new Error("Activity not found or already verified");
+  const activity = await activities.findOne({ _id: activityId });
+  if (activity?.projectId) await updateProjectProgress(String(activity.projectId));
   return activity ? toApiDocument(activity) : null;
 }

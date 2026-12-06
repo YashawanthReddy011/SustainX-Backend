@@ -19,7 +19,7 @@ cd frontend; npm.cmd run dev
 cd admin; npm.cmd run dev
 ```
 
-The public app runs on port 3000 and the admin console on port 3001. Seed records are written to the configured MongoDB when you explicitly run `npm.cmd run seed` from `backend`.
+The public and admin frontend runs on port 3000. Admin routes are available under `/admin`; seed records are written to the configured MongoDB when you explicitly run `npm.cmd run seed` from `backend`.
 
 Set `DATABASE_URL` in `backend/.env` to your MongoDB connection string first. The API connects to MongoDB at startup and runs on `http://localhost:5000` by default.
 
@@ -88,6 +88,15 @@ Collection routes accept pagination and relevant filters such as `status`, `sdgI
 - `POST /api/admin/users`, `PATCH /api/admin/users/:id` (administrator; create, role changes and account suspension/reactivation)
 - `PATCH /api/admin/activities/:id/review`, `POST /api/admin/users` (administrator)
 - `GET /api/certificates/mine`, `GET /api/certificates/verify/:id`
+
+## Initial administrator setup
+
+Public registration only creates Student or Public / Community accounts. Create the first administrator through the backend bootstrap script:
+
+1. In `backend/.env`, set a strong `ADMIN_ACCESS_KEY` and the `BOOTSTRAP_ADMIN_NAME`, `BOOTSTRAP_ADMIN_EMAIL`, and `BOOTSTRAP_ADMIN_PASSWORD` values. Phone and department are optional. Keep these values in the backend environment; do not put the access key in a `NEXT_PUBLIC_*` variable or commit `.env`.
+2. From the `backend` directory, run `npm run bootstrap:admin -- --confirm-initial-admin` once. The script requires a MongoDB deployment that supports transactions and refuses to run after an administrator exists.
+3. Open the Admin app's `/login` page and enter that account's email, password, and `ADMIN_ACCESS_KEY`. A successful sign-in opens `/dashboard`.
+4. Use **User Management → Create Admin** for additional admin accounts. This endpoint requires an authenticated admin session; the public registration route cannot create admin accounts. Admin passwords are hashed before storage.
 - `GET|PATCH /api/users/me` (signed in; profile name/avatar)
 - `GET /api/points/mine`, `GET /api/badges`, `GET /api/badges/mine`
 - `GET|PATCH /api/admin/rewards`, `GET /api/admin/points/transactions` (administrator)

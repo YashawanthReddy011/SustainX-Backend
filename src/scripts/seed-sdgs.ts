@@ -10,17 +10,22 @@ async function seedSdgs() {
 			await collection.updateOne(
 				{ _id: sdg.id },
 				{
-					$set: {
+					$setOnInsert: {
 						name: sdg.title,
 						shortName: sdg.code,
 						description: sdg.shortDescription,
+						longDescription: sdg.shortDescription,
 						color: sdg.color,
 						number: sdg.id,
 						category: sdg.category,
 						targetCount: sdg.targetCount,
+						actions: [],
+						status: "PUBLISHED",
 						isActive: true,
+						publishedAt: new Date(),
+						createdAt: new Date(),
+						updatedAt: new Date(),
 					},
-					$unset: { targets: "" },
 				},
 				{ upsert: true },
 			);

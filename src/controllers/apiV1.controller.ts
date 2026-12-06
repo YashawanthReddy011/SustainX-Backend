@@ -36,7 +36,7 @@ export async function getActivityById(req: Request, res: Response) {
 export async function sdgProgress(req: Request, res: Response) {
 	const id = Number(req.params.id);
 	if (!Number.isInteger(id) || id < 1 || id > 17) return res.status(400).json({ error: "SDG id must be an integer between 1 and 17." });
-	const sdg = await (await getCollection("Sdg")).findOne({ _id: id }, { projection: { _id: 1, name: 1 } });
+  const sdg = await (await getCollection("Sdg")).findOne({ _id: id, isActive: { $ne: false }, status: { $ne: "ARCHIVED" }, $or: [{ publishedAt: { $ne: null } }, { status: "PUBLISHED" }] }, { projection: { _id: 1, name: 1 } });
 	if (!sdg) return res.status(404).json({ error: "SDG not found." });
 	const [totalActions, verifiedActions] = await Promise.all([
 		(await getCollection("Activity")).countDocuments({ sdgId: id, isDemo: { $ne: true } }),
@@ -124,7 +124,7 @@ export async function analyticsSdgs(_req: Request, res: Response) {
 		{ $group: { _id: "$sdgId", verifiedActions: { $sum: 1 } } },
 		{ $sort: { _id: 1 } },
 	]).toArray();
-	const sdgs = await (await getCollection("Sdg")).find({}, { projection: { _id: 1, name: 1 } }).toArray();
+	const sdgs = await (await getCollection("Sdg")).find({ isActive: { $ne: false }, status: { $ne: "ARCHIVED" }, $or: [{ publishedAt: { $ne: null } }, { status: "PUBLISHED" }] }, { projection: { _id: 1, name: 1 } }).toArray();
 	const names = new Map(sdgs.map((sdg) => [Number(sdg._id), sdg.name ?? `SDG ${sdg._id}`]));
 	return res.json(rows.map((row) => ({ sdgId: Number(row._id), title: names.get(Number(row._id)) ?? `SDG ${row._id}`, verifiedActions: Number(row.verifiedActions) })));
 }

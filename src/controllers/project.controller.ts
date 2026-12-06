@@ -3,11 +3,11 @@ import type { Document, Sort } from "mongodb";
 import type { Request, Response } from "express";
 import { getCollection, getMongoClient, toApiDocument } from "../config/db";
 import { recordAdminAction } from "../services/adminAudit.service";
-import { awardPointsInTransaction, getRewardRules } from "../services/reward.service";
-import { rejectActivity, verifyActivity } from "../services/impact.service";
+import { rejectActivity, requestActivityChanges, verifyActivity } from "../services/impact.service";
+import { getProjectProgress, updateProjectProgress } from "../services/projectMetrics.service";
 import { calculatePoints } from "../utils/points";
 
-const categories = ["Environment", "Education", "Community", "Health", "Technology", "Agriculture", "Water Conservation", "Other"];
+const categories = ["Environment", "Education", "Community", "Health", "Technology", "Agriculture", "Water Conservation", "Energy", "Other"];
 const hidden = { deletedAt: { $exists: false }, isDeleted: { $ne: true } };
 const publicStatuses = ["PUBLISHED", "ACTIVE", "COMPLETED"];
 
@@ -34,6 +34,12 @@ function publicProjectClause() {
 	] };
 }
 
+function isPublicProject(project: Record<string, any>) {
+	return ["PUBLISHED", "ACTIVE", "COMPLETED"].includes(String(project.status).toUpperCase())
+		&& String(project.visibility ?? "PUBLIC").toUpperCase() !== "PRIVATE"
+		&& project.isPublished !== false;
+}
+
 function projectDateExpressions() {
 	const start = { $convert: { input: { $ifNull: ["$startDate", "$createdAt"] }, to: "date", onError: null, onNull: null } };
 	const end = { $convert: { input: { $ifNull: ["$endDate", "$deadline"] }, to: "date", onError: null, onNull: null } };
@@ -50,6 +56,18 @@ function positiveInt(value: unknown, fallback: number, max: number) {
 function cleanProject(project: Record<string, any>) {
 	const { memberIds: _memberIds, ...fields } = project;
 	return toApiDocument(fields);
+}
+
+function emitProjectEvent(req: Request, userId: string, eventName: string, payload: Record<string, unknown>) {
+	const io = req.app.get("io") as { to: (room: string) => { emit: (event: string, data: unknown) => void } } | undefined;
+	if (io) io.to(`user:${userId}`).emit(eventName, payload);
+}
+
+async function notifyProjectUser(req: Request, userId: string, title: string, message: string, eventName?: string, eventPayload: Record<string, unknown> = {}) {
+	const notification = { _id: randomUUID(), userId, title, message, read: false, createdAt: new Date() };
+	await (await getCollection("Notification")).insertOne(notification);
+	emitProjectEvent(req, userId, "notification:new", { id: String(notification._id), title, body: message, createdAt: notification.createdAt });
+	if (eventName) emitProjectEvent(req, userId, eventName, eventPayload);
 }
 
 async function projectMembers(project: Record<string, any>) {
@@ -90,22 +108,6 @@ async function syncParticipantCount(projectId: string) {
 	return participants;
 }
 
-async function calculateProjectProgress(projectId: string) {
-	const result = await readProjectProgress(projectId);
-	await (await getCollection("Project")).updateOne({ _id: projectId }, { $set: { progress: result.progress, updatedAt: new Date() } });
-	return result;
-}
-
-async function readProjectProgress(projectId: string) {
-	const milestones = await getCollection("ProjectMilestone");
-	const [total, completed] = await Promise.all([
-		milestones.countDocuments({ projectId }),
-		milestones.countDocuments({ projectId, status: "COMPLETED" }),
-	]);
-	const progress = total ? Math.round((completed / total) * 100) : 0;
-	return { progress, total, completed };
-}
-
 export async function listProjects(req: Request, res: Response) {
 	const status = typeof req.query.status === "string" ? req.query.status.toUpperCase() : "ALL";
 	if (!['ALL', 'ACTIVE', 'UPCOMING', 'COMPLETED', 'PENDING', 'CHANGES_REQUESTED', 'DRAFT', 'REJECTED', 'ARCHIVED'].includes(status)) return res.status(400).json({ error: "Invalid project status filter." });
@@ -122,11 +124,11 @@ export async function listProjects(req: Request, res: Response) {
 	if (mine && !req.user) return res.status(401).json({ error: "Sign in to view your projects." });
 
 	const clauses: Document[] = [hidden];
-	if (process.env.NODE_ENV === "production") clauses.push({ isDemo: { $ne: true } });
 	if (mine) {
 		const membershipIds = await (await getCollection("ProjectMembership")).distinct("projectId", { userId: req.user!.id, status: { $nin: ["REMOVED", "REJECTED"] } });
 		clauses.push({ $or: [{ ownerId: req.user!.id }, { _id: { $in: membershipIds } }, { memberIds: req.user!.id }] });
 	} else clauses.push(publicProjectClause() as Document);
+	if (process.env.NODE_ENV === "production" || !mine) clauses.push({ isDemo: { $ne: true } });
 
 	const requestedSdg = req.query.sdg ?? req.query.sdgId;
 	if (requestedSdg !== undefined) {
@@ -138,14 +140,26 @@ export async function listProjects(req: Request, res: Response) {
 	if (category && category !== "ALL") clauses.push({ category });
 	if (search) {
 		const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-		clauses.push({ $or: [{ title: { $regex: escaped, $options: "i" } }, { description: { $regex: escaped, $options: "i" } }, { problem: { $regex: escaped, $options: "i" } }, { solution: { $regex: escaped, $options: "i" } }, { expectedImpact: { $regex: escaped, $options: "i" } }, { objectives: { $regex: escaped, $options: "i" } }, { skillsRequired: { $regex: escaped, $options: "i" } }] });
+		const matchingGoals = await (await getCollection("Sdg")).find({ $or: [
+			{ name: { $regex: escaped, $options: "i" } },
+			{ shortName: { $regex: escaped, $options: "i" } },
+			{ description: { $regex: escaped, $options: "i" } },
+		] }, { projection: { _id: 1, number: 1 } }).toArray();
+		const explicitGoal = search.match(/^(?:sdg|goal)\s*(1[0-7]|[1-9])$/i) ?? search.match(/^(1[0-7]|[1-9])$/);
+		const matchingGoalNumbers = [...new Set([
+			...matchingGoals.map((goal) => Number(goal.number ?? goal._id)),
+			...(explicitGoal ? [Number(explicitGoal[1])] : []),
+		].filter((number) => Number.isInteger(number) && number >= 1 && number <= 17))];
+		const searchBranches: Document[] = [{ title: { $regex: escaped, $options: "i" } }, { description: { $regex: escaped, $options: "i" } }, { problem: { $regex: escaped, $options: "i" } }, { solution: { $regex: escaped, $options: "i" } }, { expectedImpact: { $regex: escaped, $options: "i" } }, { objectives: { $regex: escaped, $options: "i" } }, { skillsRequired: { $regex: escaped, $options: "i" } }];
+		if (matchingGoalNumbers.length) searchBranches.push({ sdgId: { $in: matchingGoalNumbers } }, { sdgNumbers: { $in: matchingGoalNumbers } });
+		clauses.push({ $or: searchBranches });
 	}
 	const now = new Date();
 	const dates = projectDateExpressions();
 	if (mine && ["PENDING", "CHANGES_REQUESTED", "DRAFT", "REJECTED", "ARCHIVED"].includes(status)) clauses.push({ status });
 	else if (status === "ACTIVE") clauses.push({ $and: [{ status: { $in: ["PUBLISHED", "ACTIVE"] } }, { $expr: { $and: [{ $or: [{ $eq: [dates.start, null] }, { $lte: [dates.start, now] }] }, { $or: [{ $eq: [dates.end, null] }, { $gte: [dates.end, now] }] }] } }] });
 	else if (status === "UPCOMING") clauses.push({ $and: [{ status: { $in: ["PUBLISHED", "ACTIVE"] } }, { $expr: { $gt: [dates.start, now] } }] });
-	else if (status === "COMPLETED") clauses.push({ $or: [{ status: "COMPLETED" }, { $and: [{ status: { $in: ["PUBLISHED", "ACTIVE"] } }, { $expr: { $lt: [dates.end, now] } }] }] });
+	else if (status === "COMPLETED") clauses.push({ $or: [{ status: "COMPLETED" }, { $and: [{ status: { $in: ["PUBLISHED", "ACTIVE"] } }, { $expr: { $and: [{ $ne: [dates.end, null] }, { $lt: [dates.end, now] }] } }] }] });
 	else if (mine && status !== "ALL") clauses.push({ status });
 	const filter = { $and: clauses };
 	const sorts: Record<string, Sort> = {
@@ -175,7 +189,9 @@ export async function listProjects(req: Request, res: Response) {
 			const id = String(project._id);
 			const legacy = Array.isArray(project.memberIds) ? project.memberIds.filter((memberId: unknown): memberId is string => typeof memberId === "string") : [];
 			const participants = new Set([String(project.ownerId ?? ""), ...(counts.get(id) ?? []), ...legacy].filter(Boolean));
-			return { ...cleanProject(project), sdgNumbers: project.sdgNumbers ?? [project.sdgId].filter(Boolean), computedStatus: computedStatus(project), participantCount: participants.size, joined: Boolean(req.user && (String(project.ownerId) === req.user.id || participants.has(req.user.id))), membershipStatus: req.user ? currentMembership.get(id) ?? (String(project.ownerId) === req.user.id ? "APPROVED" : "NONE") : "NONE" };
+			const fields = cleanProject(project);
+			if (!mine) { delete fields.ownerId; delete fields.submittedBy; delete fields.reviewedBy; }
+			return { ...fields, sdgNumbers: project.sdgNumbers ?? [project.sdgId].filter(Boolean), computedStatus: computedStatus(project), participantCount: participants.size, joined: Boolean(req.user && (String(project.ownerId) === req.user.id || participants.has(req.user.id))), membershipStatus: req.user ? currentMembership.get(id) ?? (String(project.ownerId) === req.user.id ? "APPROVED" : "NONE") : "NONE" };
 		}),
 		pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
 	});
@@ -190,61 +206,110 @@ export async function getProjectStats(_req: Request, res: Response) {
 		projects.countDocuments(publicFilter),
 		projects.countDocuments({ $and: [publicFilter, { status: { $in: ["PUBLISHED", "ACTIVE"] } }, { $expr: { $and: [{ $or: [{ $eq: [dates.start, null] }, { $lte: [dates.start, now] }] }, { $or: [{ $eq: [dates.end, null] }, { $gte: [dates.end, now] }] }] } }] }),
 		projects.countDocuments({ $and: [publicFilter, { status: { $in: ["PUBLISHED", "ACTIVE"] } }, { $expr: { $gt: [dates.start, now] } }] }),
-		projects.countDocuments({ $and: [publicFilter, { $or: [{ status: "COMPLETED" }, { $and: [{ status: { $in: ["PUBLISHED", "ACTIVE"] } }, { $expr: { $lt: [dates.end, now] } }] }] }] }),
+		projects.countDocuments({ $and: [publicFilter, { $or: [{ status: "COMPLETED" }, { $and: [{ status: { $in: ["PUBLISHED", "ACTIVE"] } }, { $expr: { $and: [{ $ne: [dates.end, null] }, { $lt: [dates.end, now] }] } }] }] }] }),
 		(await getCollection("ProjectMembership")).aggregate([
 			{ $match: { status: "APPROVED" } },
 			{ $lookup: { from: "Project", localField: "projectId", foreignField: "_id", as: "project" } },
 			{ $unwind: "$project" },
-			{ $match: { "project.status": { $in: publicStatuses }, "project.visibility": { $ne: "PRIVATE" }, "project.deletedAt": { $exists: false }, "project.isDeleted": { $ne: true }, "project.isDemo": { $ne: true } } },
+			{ $match: { "project.status": { $in: publicStatuses }, "project.visibility": { $ne: "PRIVATE" }, "project.isPublished": { $ne: false }, "project.deletedAt": { $exists: false }, "project.isDeleted": { $ne: true }, "project.isDemo": { $ne: true } } },
 			{ $group: { _id: "$userId" } }, { $count: "total" },
 		]).toArray(),
 		(await getCollection("ProjectEvidence")).aggregate([
 			{ $match: { status: "APPROVED" } },
 			{ $lookup: { from: "Project", localField: "projectId", foreignField: "_id", as: "project" } },
 			{ $unwind: "$project" },
-			{ $match: { "project.status": { $in: publicStatuses }, "project.visibility": { $ne: "PRIVATE" }, "project.deletedAt": { $exists: false }, "project.isDeleted": { $ne: true }, "project.isDemo": { $ne: true } } },
-			{ $unwind: "$sdgNumbers" }, { $group: { _id: "$sdgNumbers" } }, { $count: "total" },
+			{ $match: { "project.status": { $in: publicStatuses }, "project.visibility": { $ne: "PRIVATE" }, "project.isPublished": { $ne: false }, "project.deletedAt": { $exists: false }, "project.isDeleted": { $ne: true }, "project.isDemo": { $ne: true } } },
+			{ $set: { sdgNumbers: { $cond: [{ $gt: [{ $size: { $ifNull: ["$sdgNumbers", []] } }, 0] }, "$sdgNumbers", ["$sdgId"]] } } },
+			{ $unwind: "$sdgNumbers" }, { $match: { sdgNumbers: { $type: "number", $gte: 1, $lte: 17 } } }, { $group: { _id: "$sdgNumbers" } }, { $count: "total" },
 		]).toArray(),
 	]);
 	return res.json({ publishedProjects, activeProjects, upcomingProjects, completedProjects, uniqueParticipants: Number(participants[0]?.total ?? 0), verifiedSdgs: Number(verifiedRows[0]?.total ?? 0) });
+}
+
+export async function getAdminProjectStats(_req: Request, res: Response) {
+	const projects = await getCollection("Project");
+	const base: Document = { ...hidden, isDemo: { $ne: true } };
+	const now = new Date();
+	const dates = projectDateExpressions();
+	const [totalProjects, pendingReview, published, active, completed, approvedMembers] = await Promise.all([
+		projects.countDocuments(base),
+		projects.countDocuments({ $and: [base, { $or: [{ status: "PENDING" }, { approvalStatus: "PENDING_REVIEW" }] }] }),
+		projects.countDocuments({ $and: [base, publicProjectClause()] }),
+		projects.countDocuments({ $and: [base, publicProjectClause(), { status: { $in: ["PUBLISHED", "ACTIVE"] } }, { $expr: { $and: [{ $or: [{ $eq: [dates.start, null] }, { $lte: [dates.start, now] }] }, { $or: [{ $eq: [dates.end, null] }, { $gte: [dates.end, now] }] }] } }] }),
+		projects.countDocuments({ $and: [base, { $or: [
+			{ status: "COMPLETED", ...publicProjectClause() },
+			{ $and: [publicProjectClause(), { status: { $in: ["PUBLISHED", "ACTIVE"] } }, { $expr: { $and: [{ $ne: [dates.end, null] }, { $lt: [dates.end, now] }] } }] },
+		] }] }),
+		(await getCollection("ProjectMembership")).aggregate([
+			{ $match: { status: "APPROVED" } },
+			{ $lookup: { from: "Project", localField: "projectId", foreignField: "_id", as: "project" } },
+			{ $unwind: "$project" },
+			{ $match: { "project.deletedAt": { $exists: false }, "project.isDeleted": { $ne: true }, "project.isDemo": { $ne: true }, "project.status": { $in: publicStatuses }, "project.visibility": { $ne: "PRIVATE" }, "project.isPublished": { $ne: false } } },
+			{ $count: "total" },
+		]).toArray(),
+	]);
+	return res.json({ totalProjects, pendingReview, published, active, completed, approvedMembers: Number(approvedMembers[0]?.total ?? 0) });
 }
 
 export async function getProject(req: Request, res: Response) {
 	const project = await (await getCollection("Project")).findOne({ _id: String(req.params.id), ...hidden });
 	if (!project || (process.env.NODE_ENV === "production" && project.isDemo === true)) return res.status(404).json({ error: "Project not found." });
 	const ownerOrAdmin = Boolean(req.user && (String(project.ownerId) === req.user.id || req.user.role === "ADMIN"));
-	const publicProject = ["PUBLISHED", "ACTIVE", "COMPLETED"].includes(String(project.status).toUpperCase()) && String(project.visibility ?? "PUBLIC").toUpperCase() !== "PRIVATE" && project.isPublished !== false;
+	const publicProject = isPublicProject(project);
 	const userMembership = req.user ? await (await getCollection("ProjectMembership")).findOne({ projectId: String(project._id), userId: req.user.id }) : null;
 	const joined = Boolean(req.user && (String(project.ownerId) === req.user.id || userMembership?.status === "APPROVED" || (Array.isArray(project.memberIds) && project.memberIds.includes(req.user.id))));
+	const canAccessProjectWork = Boolean(req.user?.role === "ADMIN" || (joined && computedStatus(project) === "ACTIVE" && publicProject));
 	if (!publicProject && !ownerOrAdmin && !joined && userMembership?.status !== "INVITED") return res.status(404).json({ error: "Project not found." });
-	const [owner, team, pendingMembers, milestones, discussions, activities, evidence, progress] = await Promise.all([
+	const projectSdgNumbers: number[] = Array.isArray(project.sdgNumbers) && project.sdgNumbers.length ? project.sdgNumbers.map(Number) : [Number(project.sdgId)].filter(Number.isInteger);
+	const [owner, team, pendingMembers, milestones, discussions, activities, evidence, relatedChallenges, progress] = await Promise.all([
 		(await getCollection("User")).findOne({ _id: String(project.ownerId) }, { projection: { name: 1 } }),
 		projectMembers(project),
-		ownerOrAdmin ? (await getCollection("ProjectMembership")).find({ projectId: String(project._id), status: "PENDING" }).sort({ createdAt: 1 }).toArray() : Promise.resolve([]),
-		(await getCollection("ProjectMilestone")).find({ projectId: String(project._id) }).sort({ createdAt: 1 }).toArray(),
-		joined ? (await getCollection("ProjectDiscussion")).find({ projectId: String(project._id) }).sort({ createdAt: -1 }).limit(100).toArray() : Promise.resolve([]),
-		(await getCollection("Activity")).find({ projectId: String(project._id), status: "VERIFIED", isDemo: { $ne: true } }).sort({ reviewedAt: -1, createdAt: -1 }).limit(20).toArray(),
-		(await getCollection("ProjectEvidence")).find(joined ? { projectId: String(project._id) } : { projectId: String(project._id), status: "APPROVED" }).sort({ createdAt: -1 }).limit(30).toArray(),
-		readProjectProgress(String(project._id)),
+		ownerOrAdmin ? (await getCollection("ProjectMembership")).find({ projectId: String(project._id), status: "PENDING" }).sort({ requestedAt: 1, createdAt: 1 }).toArray() : Promise.resolve([]),
+		canAccessProjectWork ? (await getCollection("ProjectMilestone")).find({ projectId: String(project._id) }).sort({ createdAt: 1 }).toArray() : Promise.resolve([]),
+		canAccessProjectWork ? (await getCollection("ProjectDiscussion")).find({ projectId: String(project._id) }).sort({ createdAt: -1 }).limit(100).toArray() : Promise.resolve([]),
+		(req.user?.role === "ADMIN" || publicProject || canAccessProjectWork) ? (await getCollection("Activity")).find({ projectId: String(project._id), ...(req.user?.role === "ADMIN" ? {} : { status: "VERIFIED" }), isDemo: { $ne: true } }).sort({ reviewedAt: -1, createdAt: -1 }).limit(50).toArray() : Promise.resolve([]),
+		canAccessProjectWork ? (await getCollection("ProjectEvidence")).find({ projectId: String(project._id) }).sort({ createdAt: -1 }).limit(50).toArray() : publicProject ? (await getCollection("ProjectEvidence")).find({ projectId: String(project._id), status: "APPROVED" }).sort({ createdAt: -1 }).limit(50).toArray() : Promise.resolve([]),
+		projectSdgNumbers.length ? (await getCollection("Challenge")).find({ status: { $in: ["ACTIVE", "PUBLISHED"] }, isDemo: { $ne: true }, $or: [{ sdgId: { $in: projectSdgNumbers } }, { sdgNumbers: { $in: projectSdgNumbers } }] }).sort({ createdAt: -1 }).limit(24).toArray() : Promise.resolve([]),
+		getProjectProgress(String(project._id)),
 	]);
 	const pendingUserIds = pendingMembers.map((row) => String(row.userId));
 	const pendingUsers = pendingUserIds.length ? await (await getCollection("User")).find({ _id: { $in: pendingUserIds } }, { projection: { name: 1, email: 1 } }).toArray() : [];
 	const pendingById = new Map(pendingUsers.map((user) => [String(user._id), user]));
+	const now = new Date();
+	const activeChallenges = relatedChallenges.filter((challenge) => {
+		const start = toDate(challenge.startDate ?? challenge.createdAt);
+		const end = toDate(challenge.endDate ?? challenge.deadline);
+		return (!start || start <= now) && (!end || end >= now);
+	}).slice(0, 4).map((challenge) => ({ id: String(challenge._id), title: String(challenge.title ?? "Sustainability challenge"), description: String(challenge.description ?? ""), sdgId: Number(challenge.sdgId ?? projectSdgNumbers[0] ?? 1), endDate: challenge.endDate ?? challenge.deadline }));
+	const publicEvidence = evidence.map((item) => {
+		const document = toApiDocument(item);
+		if (ownerOrAdmin || joined) return document;
+		const { submittedBy: _submittedBy, reviewedBy: _reviewedBy, reviewComment: _reviewComment, reviewedAt: _reviewedAt, activityId: _activityId, ...safeDocument } = document;
+		return safeDocument;
+	});
+	const publicActivities = activities.map((activity) => {
+		const document = toApiDocument(activity);
+		if (ownerOrAdmin || joined) return document;
+		return { id: document.id, title: document.title, description: document.description, sdgId: document.sdgId, status: document.status, points: document.points, createdAt: document.createdAt, reviewedAt: document.reviewedAt };
+	});
 	const clean = cleanProject(project);
+	if (!ownerOrAdmin && !joined) { delete clean.ownerId; delete clean.submittedBy; delete clean.reviewedBy; }
 	return res.json({
 		...clean,
-		sdgNumbers: project.sdgNumbers ?? [project.sdgId].filter(Boolean),
+		sdgNumbers: projectSdgNumbers,
 		computedStatus: computedStatus(project),
 		participantCount: team.length,
 		ownerName: owner?.name ?? project.ownerName ?? "SustainX member",
 		joined,
 		membershipStatus: joined ? "APPROVED" : userMembership?.status ?? "NONE",
-		team: team.map((member) => ({ ...member, email: ownerOrAdmin ? member.email : undefined })),
+		canParticipate: joined && computedStatus(project) === "ACTIVE" && publicProject,
+		team: ownerOrAdmin || joined ? team.map((member) => ({ ...member, email: ownerOrAdmin ? member.email : undefined })) : [],
 		membershipRequests: pendingMembers.map((member) => ({ id: String(member.userId), membershipId: String(member._id), name: pendingById.get(String(member.userId))?.name ?? "SustainX member", email: pendingById.get(String(member.userId))?.email ?? "", createdAt: member.createdAt })),
 		milestones: milestones.map(toApiDocument),
 		discussions: discussions.map(toApiDocument),
-		activities: activities.map(toApiDocument),
-		evidence: evidence.map(toApiDocument),
+		activities: publicActivities,
+		evidence: publicEvidence,
+		relatedChallenges: activeChallenges,
 		progress: progress.progress,
 	});
 }
@@ -310,9 +375,10 @@ export async function joinProject(req: Request, res: Response) {
 		await syncParticipantCount(String(project._id));
 		return res.json({ id: String(project._id), status: "APPROVED", message: "Project invitation accepted." });
 	}
+	const membershipId = current ? String(current._id) : randomUUID();
 	if (current) await memberships.updateOne({ _id: current._id, status: { $in: ["REJECTED", "REMOVED"] } }, { $set: { status: "PENDING", role: "MEMBER", requestedAt: now, updatedAt: now }, $unset: { reviewedAt: "", reviewedBy: "" } });
-	else await memberships.insertOne({ _id: randomUUID(), projectId: String(project._id), userId: req.user!.id, role: "MEMBER", status: "PENDING", requestedAt: now, createdAt: now, updatedAt: now });
-	if (project.ownerId) await (await getCollection("Notification")).insertOne({ _id: randomUUID(), userId: String(project.ownerId), title: "Project membership request", message: `A SustainX member requested to join ${project.title}.`, read: false, createdAt: now });
+	else await memberships.insertOne({ _id: membershipId, projectId: String(project._id), userId: req.user!.id, role: "MEMBER", status: "PENDING", requestedAt: now, createdAt: now, updatedAt: now });
+	if (project.ownerId) await notifyProjectUser(req, String(project.ownerId), "Project membership request", `A SustainX member requested to join ${project.title}.`, "project:membership-requested", { projectId: String(project._id), membershipId, status: "PENDING" });
 	return res.status(201).json({ id: String(project._id), status: "PENDING", message: "Membership request submitted to the project team." });
 }
 
@@ -326,28 +392,20 @@ export async function updateProjectMembership(req: Request, res: Response) {
 	if (!member) return res.status(404).json({ error: "Membership request not found." });
 	const status = String(req.body.status ?? "").toUpperCase();
 	if (!['APPROVED', 'REJECTED', 'REMOVED'].includes(status)) return res.status(400).json({ error: "status must be APPROVED, REJECTED, or REMOVED." });
+	if (status === "APPROVED" && (!isPublicProject(project) || computedStatus(project) !== "ACTIVE")) return res.status(409).json({ error: "Membership requests can be approved while the project is publicly active." });
 	if (req.user!.role !== "ADMIN" && req.user!.id !== String(project.ownerId) && req.body.role) return res.status(403).json({ error: "Only the project owner can assign team leader roles." });
 	const oldApproved = member.status === "APPROVED";
 	const role = req.body.role === "LEADER" ? "LEADER" : req.body.role === "MEMBER" ? "MEMBER" : member.role;
 	const now = new Date();
-	if (status === "APPROVED" && !oldApproved) {
-		const session = (await getMongoClient()).startSession();
-		try {
-			await session.withTransaction(async () => {
-				const update = await memberships.updateOne({ _id: member._id, status: member.status }, { $set: { status, role, reviewedBy: req.user!.id, reviewedAt: now, updatedAt: now, joinedAt: member.joinedAt ?? now } }, { session });
-				if (!update.matchedCount) throw new Error("This project membership changed during review.");
-				const rules = await getRewardRules(session);
-				await awardPointsInTransaction({ userId: String(member.userId), points: rules.projectParticipation, reason: `Joined project: ${String(project.title ?? "Impact project")}`, sourceType: "PROJECT_PARTICIPATION", sourceId: String(project._id), session });
-			});
-		} finally { await session.endSession(); }
-	} else {
-		const update = await memberships.updateOne({ _id: member._id, status: member.status }, { $set: { status, role, reviewedBy: req.user!.id, reviewedAt: now, updatedAt: now, ...(status === "APPROVED" ? { joinedAt: member.joinedAt ?? now } : {}) } });
-		if (!update.matchedCount) return res.status(409).json({ error: "This project membership changed during review." });
-	}
+	const update = await memberships.updateOne({ _id: member._id, status: member.status }, { $set: { status, role, reviewedBy: req.user!.id, reviewedAt: now, updatedAt: now, ...(status === "APPROVED" ? { joinedAt: member.joinedAt ?? now } : {}) } });
+	if (!update.matchedCount) return res.status(409).json({ error: "This project membership changed during review." });
 	if (oldApproved !== (status === "APPROVED")) await syncParticipantCount(String(project._id));
 	const userId = String(req.params.memberId);
 	const notificationTitle = status === "APPROVED" ? "Project membership approved" : status === "REJECTED" ? "Project membership declined" : "Project membership removed";
-	await (await getCollection("Notification")).insertOne({ _id: randomUUID(), userId, title: notificationTitle, message: `Your membership for ${project.title} is ${status.toLowerCase()}.`, read: false, createdAt: new Date() });
+	const message = status === "APPROVED" ? `Your request to join ${project.title} was approved.` : status === "REJECTED" ? `Your request to join ${project.title} was declined.` : `Your membership in ${project.title} was removed.`;
+	const eventName = status === "APPROVED" ? "project:membership-approved" : status === "REJECTED" ? "project:membership-rejected" : "project:membership-removed";
+	await recordAdminAction(req.user!.id, `PROJECT_MEMBERSHIP_${status}`, "PROJECT_MEMBERSHIP", String(member._id), `${userId}'s membership in ${project.title} was ${status.toLowerCase()}.`);
+	await notifyProjectUser(req, userId, notificationTitle, message, eventName, { projectId: String(project._id), membershipId: String(member._id), status, message });
 	return res.json({ userId, role, status });
 }
 
@@ -387,33 +445,40 @@ export async function removeProjectMember(req: Request, res: Response) {
 export async function addProjectMilestone(req: Request, res: Response) {
 	const project = await (await getCollection("Project")).findOne({ _id: String(req.params.id), ...hidden });
 	if (!project) return res.status(404).json({ error: "Project not found." });
+	if (!isPublicProject(project) || computedStatus(project) !== "ACTIVE") return res.status(409).json({ error: "Project activities are available after the project is approved and active." });
 	if (!(await isProjectManager(project, req.user!.id, req.user!.role))) return res.status(403).json({ error: "Only project owners and approved leaders can manage milestones." });
 	const now = new Date();
 	const milestone = { _id: randomUUID(), projectId: String(project._id), title: req.body.title, description: req.body.description ?? "", dueDate: req.body.dueDate ? new Date(req.body.dueDate) : null, assignedTo: req.body.assignedTo ?? null, status: "PENDING", createdAt: now, updatedAt: now };
 	await (await getCollection("ProjectMilestone")).insertOne(milestone);
-	await calculateProjectProgress(String(project._id));
+	await updateProjectProgress(String(project._id));
 	return res.status(201).json(toApiDocument(milestone));
 }
 
 export async function updateProjectMilestone(req: Request, res: Response) {
 	const project = await (await getCollection("Project")).findOne({ _id: String(req.params.id), ...hidden });
 	if (!project) return res.status(404).json({ error: "Project not found." });
+	if (!isPublicProject(project) || computedStatus(project) !== "ACTIVE") return res.status(409).json({ error: "Project activities are available after the project is approved and active." });
 	if (!(await isProjectManager(project, req.user!.id, req.user!.role))) return res.status(403).json({ error: "Only project owners and approved leaders can manage milestones." });
 	const milestones = await getCollection("ProjectMilestone");
 	const current = await milestones.findOne({ _id: String(req.params.milestoneId), projectId: String(project._id) });
 	if (!current) return res.status(404).json({ error: "Project milestone not found." });
+	if (req.body.status === "COMPLETED" && current.status !== "COMPLETED") {
+		const verifiedEvidence = await (await getCollection("ProjectEvidence")).findOne({ projectId: String(project._id), milestoneId: String(current._id), status: "APPROVED" });
+		if (!verifiedEvidence) return res.status(409).json({ error: "A milestone can be completed after its evidence is verified by an administrator." });
+	}
 	const set: Record<string, unknown> = { updatedAt: new Date() };
 	for (const field of ["title", "description", "dueDate", "assignedTo", "status"] as const) if (req.body[field] !== undefined) set[field] = field === "dueDate" && req.body[field] ? new Date(req.body[field]) : req.body[field];
 	if (req.body.status === "COMPLETED" && current.status !== "COMPLETED") set.completedAt = new Date();
 	if (req.body.status && req.body.status !== "COMPLETED") set.completedAt = null;
 	await milestones.updateOne({ _id: current._id }, { $set: set });
-	await calculateProjectProgress(String(project._id));
+	await updateProjectProgress(String(project._id));
 	return res.json(toApiDocument((await milestones.findOne({ _id: current._id }))!));
 }
 
 export async function addProjectDiscussion(req: Request, res: Response) {
 	const project = await (await getCollection("Project")).findOne({ _id: String(req.params.id), ...hidden });
 	if (!project) return res.status(404).json({ error: "Project not found." });
+	if (!isPublicProject(project) || computedStatus(project) !== "ACTIVE") return res.status(409).json({ error: "Project participation opens after the project is approved and active." });
 	if (!(await hasApprovedMembership(project, req.user!.id))) return res.status(403).json({ error: "Only approved project members can post to the team discussion." });
 	const user = await (await getCollection("User")).findOne({ _id: req.user!.id }, { projection: { name: 1 } });
 	const discussion = { _id: randomUUID(), projectId: String(project._id), userId: req.user!.id, authorName: user?.name ?? "SustainX member", message: req.body.message, createdAt: new Date() };
@@ -453,6 +518,7 @@ export async function deleteProject(req: Request, res: Response) {
 export async function submitProjectEvidence(req: Request, res: Response) {
 	const project = await (await getCollection("Project")).findOne({ _id: String(req.params.id), ...hidden });
 	if (!project) return res.status(404).json({ error: "Project not found." });
+	if (!isPublicProject(project) || computedStatus(project) !== "ACTIVE") return res.status(409).json({ error: "Evidence can be submitted after the project is approved and active." });
 	if (!(await hasApprovedMembership(project, req.user!.id))) return res.status(403).json({ error: "Only approved project members can submit project evidence." });
 	const milestoneId = req.body.milestoneId ? String(req.body.milestoneId) : "";
 	if (milestoneId && !(await getCollection("ProjectMilestone")).findOne({ _id: milestoneId, projectId: String(project._id) })) return res.status(400).json({ error: "The selected milestone does not belong to this project." });
@@ -471,12 +537,20 @@ export async function submitProjectEvidence(req: Request, res: Response) {
 			await (await getCollection("Activity")).insertOne(activity, { session });
 		});
 	} finally { await session.endSession(); }
+	await updateProjectProgress(String(project._id));
 	return res.status(201).json(toApiDocument(evidence));
 }
 
 export async function getAdminProjects(req: Request, res: Response) {
-	const filter: Record<string, unknown> = { ...hidden, isDemo: { $ne: true } };
-	if (typeof req.query.status === "string" && req.query.status !== "ALL") filter.status = req.query.status.toUpperCase();
+	let filter: Document = { ...hidden, isDemo: { $ne: true } };
+	const status = typeof req.query.status === "string" ? req.query.status.toUpperCase() : "ALL";
+	const now = new Date();
+	const dates = projectDateExpressions();
+	if (status === "ACTIVE") filter = { $and: [filter, { status: { $in: ["PUBLISHED", "ACTIVE"] } }, { $expr: { $and: [{ $or: [{ $eq: [dates.start, null] }, { $lte: [dates.start, now] }] }, { $or: [{ $eq: [dates.end, null] }, { $gte: [dates.end, now] }] }] } }] };
+	else if (status === "COMPLETED") filter = { $and: [filter, { $or: [{ $and: [publicProjectClause(), { status: "COMPLETED" }] }, { $and: [publicProjectClause(), { status: { $in: ["PUBLISHED", "ACTIVE"] } }, { $expr: { $and: [{ $ne: [dates.end, null] }, { $lt: [dates.end, now] }] } }] }] }] };
+	else if (status === "PUBLISHED") filter = { $and: [filter, publicProjectClause()] };
+	else if (status === "CHANGES_REQUESTED") filter = { $and: [filter, { $or: [{ status }, { approvalStatus: status }] }] };
+	else if (["PENDING", "REJECTED", "ARCHIVED"].includes(status)) filter = { $and: [filter, { $or: [{ status }, { approvalStatus: status === "PENDING" ? "PENDING_REVIEW" : status }] }] };
 	const items = await (await getCollection("Project")).find(filter).sort({ createdAt: -1 }).limit(200).toArray();
 	const owners = await (await getCollection("User")).find({ _id: { $in: items.map((item) => String(item.ownerId)) } }, { projection: { name: 1, email: 1 } }).toArray();
 	const ownerMap = new Map(owners.map((owner) => [String(owner._id), owner]));
@@ -484,6 +558,36 @@ export async function getAdminProjects(req: Request, res: Response) {
 	const countMap = new Map<string, Set<string>>();
 	for (const member of memberships) { const id = String(member.projectId); if (!countMap.has(id)) countMap.set(id, new Set()); countMap.get(id)!.add(String(member.userId)); }
 	return res.json(items.map((project) => ({ ...cleanProject(project), ownerName: ownerMap.get(String(project.ownerId))?.name ?? project.ownerName ?? "SustainX member", ownerEmail: ownerMap.get(String(project.ownerId))?.email ?? "", participantCount: countMap.get(String(project._id))?.size ?? 0, computedStatus: computedStatus(project) })));
+}
+
+export async function getAdminProjectMemberships(req: Request, res: Response) {
+	const projectId = String(req.params.id);
+	const project = await (await getCollection("Project")).findOne({ _id: projectId, ...hidden });
+	if (!project) return res.status(404).json({ error: "Project not found." });
+	const rows = await (await getCollection("ProjectMembership")).find({ projectId }).sort({ requestedAt: 1, createdAt: 1 }).toArray();
+	const users = rows.length ? await (await getCollection("User")).find({ _id: { $in: rows.map((row) => String(row.userId)) } }, { projection: { name: 1, email: 1 } }).toArray() : [];
+	const byId = new Map(users.map((user) => [String(user._id), user]));
+	return res.json(rows.map((row) => ({ ...toApiDocument(row), userId: String(row.userId), studentName: byId.get(String(row.userId))?.name ?? "SustainX member", studentEmail: byId.get(String(row.userId))?.email ?? "", requestDate: row.requestedAt ?? row.createdAt })));
+}
+
+export async function getAdminProjectActivities(req: Request, res: Response) {
+	const projectId = String(req.params.id);
+	const project = await (await getCollection("Project")).findOne({ _id: projectId, ...hidden });
+	if (!project) return res.status(404).json({ error: "Project not found." });
+	const [tasks, rows] = await Promise.all([
+		(await getCollection("ProjectMilestone")).find({ projectId }).toArray(),
+		(await getCollection("Activity")).find({ projectId, isDemo: { $ne: true } }).toArray(),
+	]);
+	const userIds = [...new Set([...rows.map((row) => String(row.userId ?? "")), ...tasks.flatMap((task) => Array.isArray(task.assignedTo) ? task.assignedTo.map(String) : task.assignedTo ? [String(task.assignedTo)] : [])].filter(Boolean))];
+	const users = userIds.length ? await (await getCollection("User")).find({ _id: { $in: userIds } }, { projection: { name: 1, email: 1 } }).toArray() : [];
+	const byId = new Map(users.map((user) => [String(user._id), user]));
+	const taskItems = tasks.map((task) => {
+		const assignedIds = Array.isArray(task.assignedTo) ? task.assignedTo.map(String) : task.assignedTo ? [String(task.assignedTo)] : [];
+		const status = task.status === "COMPLETED" ? "VERIFIED" : task.status === "IN_PROGRESS" ? "IN_PROGRESS" : "TODO";
+		return { ...toApiDocument(task), projectId, recordType: "TASK", studentName: assignedIds.map((id) => byId.get(id)?.name ?? "SustainX member").join(", ") || "Not assigned", studentEmail: assignedIds.map((id) => byId.get(id)?.email ?? "").filter(Boolean).join(", "), assignedStudents: assignedIds.map((id) => byId.get(id)?.name ?? "SustainX member"), status };
+	});
+	const submittedItems = rows.map((row) => ({ ...toApiDocument(row), recordType: "SUBMISSION", studentName: byId.get(String(row.userId))?.name ?? "SustainX member", studentEmail: byId.get(String(row.userId))?.email ?? "" }));
+	return res.json([...taskItems, ...submittedItems].sort((left, right) => new Date(String(right.createdAt ?? 0)).getTime() - new Date(String(left.createdAt ?? 0)).getTime()).slice(0, 200));
 }
 
 export async function reviewProject(req: Request, res: Response) {
@@ -501,12 +605,18 @@ export async function reviewProject(req: Request, res: Response) {
 	const project = await projectCollection.findOne({ _id: String(req.params.id) });
 	await recordAdminAction(req.user!.id, `PROJECT_${normalizedDecision}`, "PROJECT", String(req.params.id), `${project?.title ?? "Project"} was ${status.toLowerCase()}.`);
 	const notificationTitle = normalizedDecision === "APPROVE" ? "Project approved" : normalizedDecision === "REQUEST_CHANGES" ? "Project changes requested" : normalizedDecision === "REJECT" ? "Project rejected" : "Project archived";
-	if (project?.ownerId) await (await getCollection("Notification")).insertOne({ _id: randomUUID(), userId: String(project.ownerId), title: notificationTitle, message: req.body.reviewNote || `${project.title} was ${status.toLowerCase()} by an administrator.`, read: false, createdAt: now });
+	const message = req.body.reviewNote || `${project?.title ?? "Your project"} was ${status.toLowerCase()} by an administrator.`;
+	const projectEvent = normalizedDecision === "APPROVE" ? "project:proposal-approved" : normalizedDecision === "REQUEST_CHANGES" ? "project:proposal-changes-requested" : normalizedDecision === "REJECT" ? "project:proposal-rejected" : "project:proposal-archived";
+	if (project?.ownerId) await notifyProjectUser(req, String(project.ownerId), notificationTitle, message, projectEvent, { projectId: String(project._id), status, reviewNote: req.body.reviewNote ?? "", message });
 	return res.json({ ...cleanProject(project!), computedStatus: computedStatus(project!) });
 }
 
-export async function listAdminProjectEvidence(_req: Request, res: Response) {
-	const rows = await (await getCollection("ProjectEvidence")).find({ status: "PENDING" }).sort({ createdAt: 1 }).limit(200).toArray();
+export async function listAdminProjectEvidence(req: Request, res: Response) {
+	const projectId = typeof req.query.projectId === "string" ? req.query.projectId : "";
+	const requestedStatus = typeof req.query.status === "string" ? req.query.status.toUpperCase() : projectId ? "ALL" : "PENDING";
+	if (!["ALL", "PENDING", "APPROVED", "REJECTED", "REVIEWING"].includes(requestedStatus)) return res.status(400).json({ error: "Invalid project evidence status." });
+	const filter: Document = { ...(projectId ? { projectId } : {}), ...(requestedStatus === "ALL" ? {} : { status: requestedStatus }) };
+	const rows = await (await getCollection("ProjectEvidence")).find(filter).sort({ createdAt: -1 }).limit(200).toArray();
 	const projects = rows.length ? await (await getCollection("Project")).find({ _id: { $in: rows.map((row) => String(row.projectId)) } }, { projection: { title: 1, ownerName: 1 } }).toArray() : [];
 	const users = rows.length ? await (await getCollection("User")).find({ _id: { $in: rows.map((row) => String(row.submittedBy)) } }, { projection: { name: 1, email: 1 } }).toArray() : [];
 	const projectMap = new Map(projects.map((item) => [String(item._id), item]));
@@ -516,7 +626,7 @@ export async function listAdminProjectEvidence(_req: Request, res: Response) {
 
 export async function reviewProjectEvidence(req: Request, res: Response) {
 	const status = String(req.body.status).toUpperCase();
-	if (!['APPROVED', 'REJECTED'].includes(status)) return res.status(400).json({ error: "status must be APPROVED or REJECTED." });
+	if (!['APPROVED', 'CHANGES_REQUESTED', 'REJECTED'].includes(status)) return res.status(400).json({ error: "status must be APPROVED, CHANGES_REQUESTED, or REJECTED." });
 	const evidenceCollection = await getCollection("ProjectEvidence");
 	const evidence = await evidenceCollection.findOne({ _id: String(req.params.id), status: "PENDING" });
 	if (!evidence) return res.status(404).json({ error: "Pending project evidence was not found." });
@@ -524,8 +634,9 @@ export async function reviewProjectEvidence(req: Request, res: Response) {
 	if (!claim.modifiedCount) return res.status(409).json({ error: "Another administrator is already reviewing this submission." });
 	try {
 		if (evidence.activityId) {
-			if (status === "APPROVED") await verifyActivity(String(evidence.activityId), req.body.reviewComment);
-			else await rejectActivity(String(evidence.activityId), req.body.reviewComment);
+			if (status === "APPROVED") await verifyActivity(String(evidence.activityId), req.body.reviewComment, req.user!.id);
+			else if (status === "CHANGES_REQUESTED") await requestActivityChanges(String(evidence.activityId), req.body.reviewComment, req.user!.id);
+			else await rejectActivity(String(evidence.activityId), req.body.reviewComment, req.user!.id);
 		}
 	} catch (error) {
 		await evidenceCollection.updateOne({ _id: evidence._id, status: "REVIEWING" }, { $set: { status: "PENDING" }, $unset: { reviewStartedBy: "", reviewStartedAt: "" } });
@@ -534,8 +645,20 @@ export async function reviewProjectEvidence(req: Request, res: Response) {
 	const now = new Date();
 	const reviewed = await evidenceCollection.updateOne({ _id: evidence._id, status: "REVIEWING" }, { $set: { status, reviewedBy: req.user!.id, reviewedAt: now, reviewComment: req.body.reviewComment ?? "", updatedAt: now }, $unset: { reviewStartedBy: "", reviewStartedAt: "" } });
 	if (!reviewed.modifiedCount) return res.status(409).json({ error: "This project evidence review could not be completed." });
+	if (status === "APPROVED" && evidence.milestoneId) {
+		await (await getCollection("ProjectMilestone")).updateOne({ _id: String(evidence.milestoneId), projectId: String(evidence.projectId) }, { $set: { status: "COMPLETED", completedAt: now, updatedAt: now } });
+	}
+	await updateProjectProgress(String(evidence.projectId));
 	await recordAdminAction(req.user!.id, `PROJECT_EVIDENCE_${status}`, "PROJECT_EVIDENCE", String(evidence._id), `Project evidence was ${status.toLowerCase()}.`);
-	if (status === "REJECTED") await (await getCollection("Notification")).insertOne({ _id: randomUUID(), userId: String(evidence.submittedBy), title: "Project evidence needs changes", message: req.body.reviewComment || "Your submitted project evidence was returned for changes.", read: false, createdAt: now });
+	const message = status === "APPROVED" ? "Your project evidence was verified." : req.body.reviewComment || (status === "CHANGES_REQUESTED" ? "Your submitted project evidence needs more information." : "Your project evidence was not accepted.");
+	const eventPayload = { projectId: String(evidence.projectId), evidenceId: String(evidence._id), status, reviewComment: req.body.reviewComment ?? "", message };
+	if (status === "APPROVED" && evidence.activityId) {
+		emitProjectEvent(req, String(evidence.submittedBy), "notification:new", { title: "Project evidence verified", body: message, createdAt: now });
+		emitProjectEvent(req, String(evidence.submittedBy), "project:evidence-reviewed", eventPayload);
+	} else {
+		const notificationTitle = status === "APPROVED" ? "Project evidence verified" : status === "CHANGES_REQUESTED" ? "Project evidence needs changes" : "Project evidence rejected";
+		await notifyProjectUser(req, String(evidence.submittedBy), notificationTitle, message, "project:evidence-reviewed", eventPayload);
+	}
 	return res.json(toApiDocument((await evidenceCollection.findOne({ _id: evidence._id }))!));
 }
 

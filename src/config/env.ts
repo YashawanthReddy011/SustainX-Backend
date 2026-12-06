@@ -11,7 +11,7 @@ export const env = {
 
   adminUrl:
     process.env.ADMIN_URL ||
-    "http://localhost:3001",
+    "http://localhost:3000",
 
   jwtSecret:
     process.env.JWT_SECRET ||

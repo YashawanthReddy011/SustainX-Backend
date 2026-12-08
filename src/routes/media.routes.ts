@@ -1,7 +1,7 @@
 import { Router, type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
 
-import { uploadMedia } from "../controllers/media.controller";
+import { serveStoredMedia, uploadMedia } from "../controllers/media.controller";
 import { auth } from "../middleware/auth";
 
 const allowedImageTypes = new Set([
@@ -48,6 +48,7 @@ function parseImageUpload(
 
 const router = Router();
 
+router.get("/:id", serveStoredMedia);
 router.post("/", auth, parseImageUpload, uploadMedia);
 
 export default router;

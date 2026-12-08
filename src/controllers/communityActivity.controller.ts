@@ -4,6 +4,7 @@ import type { Document } from "mongodb";
 import { getCollection, getMongoClient, toApiDocument } from "../config/db";
 import { recordAdminAction } from "../services/adminAudit.service";
 import { awardPointsInTransaction } from "../services/reward.service";
+import { logger } from "../utils/logger";
 
 const publicStatuses = ["PUBLISHED", "ONGOING", "COMPLETED"];
 
@@ -19,11 +20,25 @@ interface ActivityRegistrationDocument extends Document {
 
 async function activityView(activity: Record<string, any>, userId?: string, admin = false) {
 	const id = String(activity._id);
-	const registrationCollection = await getCollection("ActivityRegistration");
-	const [registeredCount, myRegistration] = await Promise.all([
-		registrationCollection.countDocuments({ activityId: id, status: { $ne: "CANCELLED" } }),
-		userId ? registrationCollection.findOne({ activityId: id, studentId: userId }) : null,
-	]);
+	const storedCount = Number(activity.registeredCount);
+	let registeredCount = Number.isFinite(storedCount) && storedCount >= 0 ? storedCount : 0;
+	let myRegistration: ActivityRegistrationDocument | null = null;
+	if (userId && !admin) {
+		try {
+			const registrationCollection = await getCollection("ActivityRegistration");
+			const [count, registration] = await Promise.all([
+				registrationCollection.countDocuments({ activityId: id, status: { $ne: "CANCELLED" } }),
+				registrationCollection.findOne({ activityId: id, studentId: userId }),
+			]);
+			registeredCount = count;
+			myRegistration = registration;
+		} catch (error) {
+			logger.warn("Unable to load community activity registration details.", {
+				activityId: id,
+				...logger.formatError(error),
+			});
+		}
+	}
 	const { createdBy: _createdBy, updatedBy: _updatedBy, internalNotes: _internalNotes, ...safe } = activity;
 	return {
 		...toApiDocument({ ...safe, sdgNumbers: safe.sdgNumbers ?? [], requiredMaterials: safe.requiredMaterials ?? [], safetyInstructions: safe.safetyInstructions ?? [] }), registeredCount,

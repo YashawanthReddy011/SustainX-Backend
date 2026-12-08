@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Request, Response } from "express";
-import type { Document, Sort } from "mongodb";
+import { ObjectId, type Document, type Sort } from "mongodb";
 import { getCollection, toApiDocument } from "../config/db";
 import { recordAdminAction } from "../services/adminAudit.service";
 import { getChallengeTasks } from "../services/challengeTasks.service";
@@ -20,6 +20,10 @@ const notDeleted = { deletedAt: { $exists: false }, isDeleted: { $ne: true } };
 
 function adminChallengeFilter() {
 	return { ...notDeleted, ...(process.env.NODE_ENV === "production" ? { isDemo: { $ne: true } } : {}) };
+}
+
+function challengeIdValues(id: string) {
+	return /^[\da-f]{24}$/i.test(id) ? [id, new ObjectId(id)] : [id];
 }
 
 function computedStatus(challenge: Record<string, any>, now = new Date()) {
@@ -324,8 +328,15 @@ export async function reviewChallengeSubmission(req: Request, res: Response) {
 
 export async function getChallenge(req: Request, res: Response) {
 	const lookup = String(req.params.id);
-	const challenge = await (await getCollection("Challenge")).findOne({ $or: [{ _id: lookup }, { slug: lookup }], ...notDeleted });
-	if (!challenge || !publicStatuses.includes(String(challenge.status).toUpperCase()) || challenge.isPublished === false || (process.env.NODE_ENV === "production" && challenge.isDemo === true)) return res.status(404).json({ error: "Challenge not found." });
+	const isAdminPreview = req.user?.role === "ADMIN";
+	const challenge = await (await getCollection("Challenge")).findOne({
+		$or: [{ _id: { $in: challengeIdValues(lookup) } }, { slug: lookup }],
+		...(isAdminPreview ? adminChallengeFilter() : notDeleted),
+	});
+	const isPublic = challenge
+		&& publicStatuses.includes(String(challenge.status).toUpperCase())
+		&& challenge.isPublished !== false;
+	if (!challenge || (!isAdminPreview && !isPublic) || (process.env.NODE_ENV === "production" && challenge.isDemo === true)) return res.status(404).json({ error: "Challenge not found." });
 	const challengeId = String(challenge._id);
 	const tasks = getChallengeTasks(challenge);
 	const relatedProjectIds = Array.isArray(challenge.relatedProjectIds) && challenge.relatedProjectIds.length

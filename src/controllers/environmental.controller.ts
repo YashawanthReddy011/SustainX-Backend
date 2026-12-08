@@ -93,6 +93,7 @@ export async function createEnvironmentalSubmission(req: Request, res: Response)
   const dedupeFingerprint = createHash("sha256")
     .update([req.user!.id, type, location.toLowerCase(), day].join("|"))
     .digest("hex");
+  const submitter = await (await getCollection("User")).findOne({ _id: req.user!.id }, { projection: { isDemo: 1 } });
   const submission = {
     _id: randomUUID(),
     userId: req.user!.id,
@@ -112,6 +113,7 @@ export async function createEnvironmentalSubmission(req: Request, res: Response)
     beforeImageUrl: req.body.beforeImageUrl || undefined,
     afterImageUrl: req.body.afterImageUrl || undefined,
     status: "PENDING",
+    ...(submitter?.isDemo === true ? { isDemo: true } : {}),
     reviewNote: null,
     submittedAt: new Date(),
   };
@@ -154,8 +156,9 @@ export async function environmentalSummary(_req: Request, res: Response) {
   const [summaryRows, verifiedSubmissions, pendingActivities, rejectedActivities] = await Promise.all([
     collection.aggregate<any>([
       { $facet: {
-        totals: [{ $group: { _id: "$type", quantity: { $sum: { $ifNull: ["$quantity", 0] } } } }],
+        totals: [{ $match: { isDemo: { $ne: true } } }, { $group: { _id: "$type", quantity: { $sum: { $ifNull: ["$quantity", 0] } } } }],
         monthly: [
+          { $match: { isDemo: { $ne: true } } },
           { $group: {
             _id: {
               month: { $dateToString: { format: "%Y-%m", date: { $ifNull: ["$verifiedAt", "$createdAt"] }, timezone: "UTC", onNull: "unknown" } },
@@ -168,9 +171,9 @@ export async function environmentalSummary(_req: Request, res: Response) {
         ],
       } },
     ]).toArray(),
-    collection.countDocuments({ type: { $in: environmentalTypes } }),
-    (await getCollection("activitySubmissions")).countDocuments({ status: "PENDING", type: { $in: environmentalTypes } }),
-    (await getCollection("activitySubmissions")).countDocuments({ status: "REJECTED", type: { $in: environmentalTypes } }),
+    collection.countDocuments({ type: { $in: environmentalTypes }, isDemo: { $ne: true } }),
+    (await getCollection("activitySubmissions")).countDocuments({ status: "PENDING", type: { $in: environmentalTypes }, isDemo: { $ne: true } }),
+    (await getCollection("activitySubmissions")).countDocuments({ status: "REJECTED", type: { $in: environmentalTypes }, isDemo: { $ne: true } }),
   ]);
   const totals = new Map<string, number>((summaryRows[0]?.totals ?? []).map((row: any) => [String(row._id), Number(row.quantity)] as [string, number]));
   const monthly = new Map<string, Record<string, number>>();
@@ -308,6 +311,7 @@ export async function reviewEnvironmentalSubmission(req: Request, res: Response)
           afterImageUrl: current.afterImageUrl,
           verifiedBy: req.user!.id,
           verifiedByName: reviewer?.name ?? "Administrator",
+          ...(current.isDemo === true ? { isDemo: true } : {}),
           verifiedAt: now,
           createdAt: current.submittedAt,
         }, { session });
@@ -315,7 +319,7 @@ export async function reviewEnvironmentalSubmission(req: Request, res: Response)
         const reward = await awardPointsInTransaction({
           userId: String(current.userId), points: rules.ecoGuardVerification,
           reason: `Verified EcoGuard activity: ${String(current.title ?? "Environmental activity")}`,
-          sourceType: "ECOGUARD_VERIFIED", sourceId: String(current._id), session,
+          sourceType: "ECOGUARD_VERIFIED", sourceId: String(current._id), session, isDemo: current.isDemo === true,
         });
         pointsAwarded = reward.points;
       }
@@ -327,6 +331,7 @@ export async function reviewEnvironmentalSubmission(req: Request, res: Response)
           ? `${current.quantity} ${current.unit} for "${current.title}" were verified and added to EcoGuard impact totals. ${pointsAwarded ? `${pointsAwarded} impact points were awarded.` : ""}`.trim()
           : `Your submission "${current.title}" was not approved. Review the moderator's note and submit a corrected report if appropriate.`,
         read: false,
+        ...(current.isDemo === true ? { isDemo: true } : {}),
         createdAt: now,
       }, { session });
       response = { ...toApiDocument(updated), pointsAwarded } as Record<string, unknown>;

@@ -79,6 +79,7 @@ export async function awardPointsInTransaction(input: {
 	sourceType: string;
 	sourceId: string;
 	session: ClientSession;
+	isDemo?: boolean;
 }) {
 	const points = Math.floor(input.points);
 	if (!Number.isSafeInteger(points) || points <= 0) return { awarded: false, points: 0, totalPoints: 0 };
@@ -92,24 +93,24 @@ export async function awardPointsInTransaction(input: {
 	const now = new Date();
 	await transactions.insertOne({
 		_id: randomUUID(), userId: input.userId, points, reason: input.reason.slice(0, 240),
-		sourceType: input.sourceType, sourceId: input.sourceId, createdAt: now,
+		sourceType: input.sourceType, sourceId: input.sourceId, ...(input.isDemo ? { isDemo: true } : {}), createdAt: now,
 	}, { session: input.session });
 	const users = await getCollection("User");
 	const update = await users.updateOne({ _id: input.userId }, { $inc: { impactPoints: points }, $set: { updatedAt: now } }, { session: input.session });
 	if (!update.matchedCount) throw new Error("Points recipient was not found.");
 	const user = await users.findOne({ _id: input.userId }, { session: input.session, projection: { impactPoints: 1 } });
 	const totalPoints = Number(user?.impactPoints ?? 0);
-	await awardThresholdBadges(input.userId, totalPoints, input.session, now);
+	await awardThresholdBadges(input.userId, totalPoints, input.session, now, input.isDemo === true);
 	return { awarded: true, points, totalPoints };
 }
 
-async function awardThresholdBadges(userId: string, totalPoints: number, session: ClientSession, now: Date) {
+async function awardThresholdBadges(userId: string, totalPoints: number, session: ClientSession, now: Date, isDemo = false) {
 	const definitions = await (await getCollection("Badge")).find({ isActive: { $ne: false }, pointsRequired: { $lte: totalPoints } }, { session }).toArray();
 	const userBadges = await getCollection("UserBadge");
 	for (const badge of definitions) {
 		await userBadges.updateOne(
 			{ userId, badgeId: String(badge._id) },
-			{ $setOnInsert: { _id: randomUUID(), userId, badgeId: String(badge._id), awardedAt: now, pointsAtAward: totalPoints, criteriaSnapshot: badge.criteria ?? { type: "POINTS", pointsRequired: badge.pointsRequired } } },
+			{ $setOnInsert: { _id: randomUUID(), userId, badgeId: String(badge._id), ...(isDemo ? { isDemo: true } : {}), awardedAt: now, pointsAtAward: totalPoints, criteriaSnapshot: badge.criteria ?? { type: "POINTS", pointsRequired: badge.pointsRequired } } },
 			{ upsert: true, session },
 		);
 	}

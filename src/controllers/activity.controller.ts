@@ -126,7 +126,7 @@ export async function createActivity(
     const legacyJoined = Array.isArray(challenge?.joinedUserIds) && challenge.joinedUserIds.includes(req.user!.id);
     if (!participation && !legacyJoined) return res.status(403).json({ error: "Join this challenge before submitting evidence." });
     if (participation?.status === "COMPLETED") return res.status(409).json({ error: "This challenge is already complete for your account." });
-    const awaitingReview = await (await getCollection("Activity")).findOne({ challengeId, userId: req.user!.id, status: { $in: ["PENDING", "NEEDS_INFO"] }, isDemo: { $ne: true } }, { projection: { _id: 1 } });
+    const awaitingReview = await (await getCollection("Activity")).findOne({ challengeId, userId: req.user!.id, status: { $in: ["PENDING", "NEEDS_INFO"] } }, { projection: { _id: 1 } });
     if (awaitingReview) return res.status(409).json({ error: "A challenge submission is already awaiting review. Wait for the review or update the requested changes." });
     const tasks = getChallengeTasks(challenge);
     const selectedTasks = Array.isArray(completedTaskIds) ? new Set(completedTaskIds.map(String)) : new Set<string>();
@@ -156,6 +156,7 @@ export async function createActivity(
     if (!projectSdgs.includes(sdgId)) return res.status(400).json({ error: "Choose an SDG associated with this project." });
   }
 
+  const submitter = await (await getCollection("User")).findOne({ _id: req.user!.id }, { projection: { isDemo: 1 } });
   const activity = {
     _id: randomUUID(),
     title,
@@ -168,6 +169,7 @@ export async function createActivity(
     ...(typeof latitude === "number" ? { latitude } : {}),
     ...(typeof longitude === "number" ? { longitude } : {}),
     status: "PENDING",
+    ...(submitter?.isDemo === true ? { isDemo: true } : {}),
     points: challengeId ? 0 : calculatePoints(quantity),
     userId: req.user!.id,
     sdgId,
@@ -185,7 +187,7 @@ export async function createActivity(
       { challengeId, userId: req.user!.id },
       {
         $set: { status: "IN_PROGRESS", updatedAt: activity.createdAt },
-        $setOnInsert: { _id: randomUUID(), progress: 0, joinedAt: activity.createdAt, createdAt: activity.createdAt },
+        $setOnInsert: { _id: randomUUID(), progress: 0, joinedAt: activity.createdAt, createdAt: activity.createdAt, ...(activity.isDemo === true ? { isDemo: true } : {}) },
       },
       { upsert: true },
     );

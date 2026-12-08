@@ -19,6 +19,7 @@ export async function publicBadges(_req: Request, res: Response) {
 	const [definitions, counts] = await Promise.all([
 		(await getCollection("Badge")).find({ isActive: { $ne: false } }).sort({ pointsRequired: 1 }).toArray(),
 		(await getCollection("UserBadge")).aggregate<{ _id: string; count: number }>([
+			{ $match: { isDemo: { $ne: true } } },
 			{ $group: { _id: "$badgeId", count: { $sum: 1 } } },
 		]).toArray(),
 	]);

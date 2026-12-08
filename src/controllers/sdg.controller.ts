@@ -250,15 +250,21 @@ export async function getSdg(req: Request, res: Response) {
 	if (!id) return res.status(400).json({ error: "SDG id must be an integer between 1 and 17." });
 	const sdg = await (await getCollection("Sdg")).findOne({ _id: id });
 	if (!sdg || !isPubliclyVisible(sdg)) return res.status(404).json({ error: "SDG not found" });
+	const relatedChallengeFilter: Record<string, unknown> = { ...activeChallengeFilter() };
+	const relatedProjectFilter: Record<string, unknown> = { ...publishedProjectFilter() };
+	if (process.env.NODE_ENV !== "production") {
+		delete relatedChallengeFilter.isDemo;
+		delete relatedProjectFilter.isDemo;
+	}
 
 	const [challenges, projects, activities, ecoActivities, allActivities, ecoSubmissions, ecoVerifiedCount] = await Promise.all([
-		(await getCollection("Challenge")).find({ ...activeChallengeFilter(), $or: [{ sdgId: id }, { sdgNumbers: id }] }).sort({ createdAt: -1 }).limit(6).toArray(),
-		(await getCollection("Project")).find({ ...publishedProjectFilter(), $or: [{ sdgId: id }, { sdgNumbers: id }] }).sort({ createdAt: -1 }).limit(6).toArray(),
+		(await getCollection("Challenge")).find({ ...relatedChallengeFilter, $or: [{ sdgId: id }, { sdgNumbers: id }] }).sort({ createdAt: -1 }).limit(6).toArray(),
+		(await getCollection("Project")).find({ ...relatedProjectFilter, $or: [{ sdgId: id }, { sdgNumbers: id }] }).sort({ createdAt: -1 }).limit(6).toArray(),
 		(await getCollection("Activity")).find({ sdgId: id, status: "VERIFIED", isDemo: { $ne: true } }).sort({ reviewedAt: -1, createdAt: -1 }).limit(6).toArray(),
-		(await getCollection("environmentalActivities")).find({ sdgNumbers: id }).sort({ verifiedAt: -1 }).limit(6).toArray(),
+		(await getCollection("environmentalActivities")).find({ sdgNumbers: id, isDemo: { $ne: true } }).sort({ verifiedAt: -1 }).limit(6).toArray(),
 		(await getCollection("Activity")).find({ sdgId: id, isDemo: { $ne: true } }).toArray(),
-		(await getCollection("activitySubmissions")).countDocuments({ sdgNumbers: id }),
-		(await getCollection("environmentalActivities")).countDocuments({ sdgNumbers: id }),
+		(await getCollection("activitySubmissions")).countDocuments({ sdgNumbers: id, isDemo: { $ne: true } }),
+		(await getCollection("environmentalActivities")).countDocuments({ sdgNumbers: id, isDemo: { $ne: true } }),
 	]);
 	const completed = allActivities.filter((item) => item.status === "VERIFIED").length + ecoVerifiedCount;
 	const totalActions = allActivities.length + ecoSubmissions;

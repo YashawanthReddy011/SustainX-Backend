@@ -31,9 +31,10 @@ New public registrations create active student accounts immediately; the current
 
 Passwords are hashed with bcrypt. Browser sessions use two-hour HttpOnly cookies; production cookies are Secure and use SameSite=None for the separately hosted app origins. State-changing cookie requests must come from `CLIENT_URL` or `ADMIN_URL`. The API still accepts bearer tokens for non-browser clients. Logout revokes the current session, password resets revoke all sessions, and protected requests load the user's current role and status from MongoDB. Admin sign-in requires the email, password, and backend-configured admin access key. Login and recovery throttles use MongoDB-backed counters. Chat message throttling remains process-local, so use shared chat rate limits and Socket.IO infrastructure before scaling to multiple API instances.
 
-For development demos, set `DEMO_ACCOUNT_PASSWORD` and run `npm run seed`. If `DATABASE_URL` points to a remote cluster, also set `ALLOW_REMOTE_DEMO_SEED=true` only after confirming that the selected database is the intended target. The idempotent seed features five SDGs and creates linked sample projects, challenges, community reports and activities, EcoGuard homepage highlights, official group conversations, and student/admin/community demo accounts:
+For development demos, set `DEMO_ACCOUNT_PASSWORD` and run `npm run seed`. If `DATABASE_URL` points to a remote cluster, also set `ALLOW_REMOTE_DEMO_SEED=true` only after confirming that the selected database is the intended target. The idempotent seed ensures all 17 SDGs exist and creates linked demo users, projects, memberships, milestones, evidence, challenges, participation, community reports and activities, simulated EcoGuard records, official group conversations, notifications, points and badges:
 
 - `student@sustainx.local` (student)
+- `student.peer@sustainx.local` (student teammate)
 - `community@sustainx.local` (community)
 - `admin@sustainx.local` (administrator)
 
@@ -43,7 +44,7 @@ The API inserts any missing official SDG records at startup without overwriting 
 npm run seed:sdgs
 ```
 
-Sample records are marked as demo data and excluded from verified impact totals; no points are awarded and no EcoGuard evidence is fabricated. Demo homepage content is hidden in production until an administrator saves or publishes real content.
+Demo records are marked as simulated and excluded from verified impact totals. Sample evidence and points are clearly labeled as demo records; live points are awarded only through the existing review workflow. Environmental readings and observations are illustrative samples, not live sensor data. Demo homepage content is hidden in production until an administrator saves or publishes real content. Run `npm.cmd run verify:local-demo` to verify the local replica set, seed idempotence, role-based API visibility, and the Smart Water approval-to-publication workflow.
 
 ## Routes
 

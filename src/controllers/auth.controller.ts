@@ -118,6 +118,7 @@ export async function login(req: Request, res: Response) {
       role: user.role,
       avatarUrl: user.avatarUrl,
       impactPoints: user.impactPoints,
+      isDemo: user.isDemo === true,
       emailVerified: true,
       ...(user.studentProfile ? { studentProfile: user.studentProfile } : {}),
     },
@@ -251,7 +252,7 @@ export async function logout(req: Request, res: Response) {
 export async function me(req: Request, res: Response) {
   const user = await (await getCollection("User")).findOne(
     { _id: req.user!.id },
-    { projection: { name: 1, email: 1, role: 1, impactPoints: 1, emailVerified: 1, avatarUrl: 1, studentProfile: 1 } }
+    { projection: { name: 1, email: 1, role: 1, impactPoints: 1, isDemo: 1, emailVerified: 1, avatarUrl: 1, studentProfile: 1 } }
   );
   return res.json(user ? toApiDocument(user) : null);
 }

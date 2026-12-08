@@ -121,7 +121,7 @@ export async function dashboard(req: Request, res: Response) {
   const joinedChallengeIds = [...new Set([...challengeParticipationRows.map((row) => String(row.challengeId)), ...legacyChallengeIds.map(String)])];
   const participationByChallenge = new Map(challengeParticipationRows.map((row) => [String(row.challengeId), row]));
   const [user, activities, notifications, certificates, projects, joinedChallenges, userReports, environmentalRecords, ecoSubmissions] = await Promise.all([
-    (await getCollection("User")).findOne({ _id: userId }, { projection: { name: 1, email: 1, role: 1, impactPoints: 1, emailVerified: 1 } }),
+    (await getCollection("User")).findOne({ _id: userId }, { projection: { name: 1, email: 1, role: 1, impactPoints: 1, emailVerified: 1, isDemo: 1 } }),
     (await getCollection("Activity")).find({ userId }).sort({ createdAt: -1 }).toArray(),
     (await getCollection("Notification")).find({ userId, conversationId: { $exists: false } }).sort({ createdAt: -1 }).limit(8).toArray(),
     (await getCollection("Certificate")).countDocuments({ userId, status: "ACTIVE" }),
@@ -181,8 +181,8 @@ export async function dashboard(req: Request, res: Response) {
   }
   const [sdgs, leaderboardUsers, usersAbove, challengeRecommendations, completedChallenges] = await Promise.all([
     (await getCollection("Sdg")).find({ isActive: { $ne: false }, status: { $ne: "ARCHIVED" }, $or: [{ publishedAt: { $ne: null } }, { status: "PUBLISHED" }] }).toArray(),
-    (await getCollection("User")).find({ status: "ACTIVE", emailVerified: true }, { projection: { name: 1, impactPoints: 1 } }).sort({ impactPoints: -1, createdAt: 1 }).limit(5).toArray(),
-    (await getCollection("User")).countDocuments({ status: "ACTIVE", emailVerified: true, impactPoints: { $gt: Number(user?.impactPoints ?? 0) } }),
+    (await getCollection("User")).find({ status: "ACTIVE", emailVerified: true, ...(user?.isDemo === true ? {} : { isDemo: { $ne: true } }) }, { projection: { name: 1, impactPoints: 1 } }).sort({ impactPoints: -1, createdAt: 1 }).limit(5).toArray(),
+    (await getCollection("User")).countDocuments({ status: "ACTIVE", emailVerified: true, ...(user?.isDemo === true ? {} : { isDemo: { $ne: true } }), impactPoints: { $gt: Number(user?.impactPoints ?? 0) } }),
     (await getCollection("Challenge")).find({ ...activeChallengeFilter(), _id: { $nin: joinedChallengeIds } }, { projection: { title: 1, difficulty: 1, points: 1, participants: 1, sdgNumbers: 1, createdAt: 1 } }).sort({ participants: -1, createdAt: -1 }).limit(4).toArray(),
     challengeParticipationRows.filter((row) => row.status === "COMPLETED").length,
   ]);
@@ -367,8 +367,8 @@ export async function adminOverview(_req: Request, res: Response) {
     (await getCollection("Project")).countDocuments({ status: "COMPLETED", isDemo: { $ne: true }, deletedAt: { $exists: false }, isDeleted: { $ne: true } }),
     (await getCollection("Project")).countDocuments({ status: { $in: ["ACTIVE", "PUBLISHED"] }, isDemo: { $ne: true }, deletedAt: { $exists: false }, isDeleted: { $ne: true } }),
     (await getCollection("User")).aggregate<any>([{ $match: { isDemo: { $ne: true } } }, { $group: { _id: null, points: { $sum: { $ifNull: ["$impactPoints", 0] } } } }]).toArray(),
-    (await getCollection("PointsTransaction")).aggregate<any>([{ $group: { _id: "$sourceType", points: { $sum: "$points" }, transactions: { $sum: 1 } } }, { $sort: { points: -1, _id: 1 } }]).toArray(),
-    (await getCollection("UserBadge")).countDocuments(),
+    (await getCollection("PointsTransaction")).aggregate<any>([{ $match: { isDemo: { $ne: true } } }, { $group: { _id: "$sourceType", points: { $sum: "$points" }, transactions: { $sum: 1 } } }, { $sort: { points: -1, _id: 1 } }]).toArray(),
+    (await getCollection("UserBadge")).countDocuments({ isDemo: { $ne: true } }),
     (await getCollection("Project")).aggregate<any>([{ $match: { isDemo: { $ne: true }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, createdAt: { $type: "date", $gte: new Date(`${firstMonth}-01T00:00:00.000Z`) } } }, { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$createdAt", timezone: "UTC" } }, count: { $sum: 1 } } }]).toArray(),
     (await getCollection("ChallengeParticipation")).aggregate<any>([{ $match: { status: { $ne: "WITHDRAWN" }, isDemo: { $ne: true }, joinedAt: { $type: "date", $gte: new Date(`${firstMonth}-01T00:00:00.000Z`) } } }, { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$joinedAt", timezone: "UTC" } }, count: { $sum: 1 } } }]).toArray(),
     (await getCollection("environmentalActivities")).aggregate<any>([{ $match: { isDemo: { $ne: true }, verifiedAt: { $type: "date", $gte: new Date(`${firstMonth}-01T00:00:00.000Z`) } } }, { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$verifiedAt", timezone: "UTC" } }, count: { $sum: 1 }, quantity: { $sum: { $ifNull: ["$quantity", 0] } } } }]).toArray(),
@@ -457,7 +457,7 @@ export async function reviewActivity(req: Request, res: Response) {
 export async function adminUsers(req: Request, res: Response) {
   const usersCollection = await getCollection("User");
   const pagination = getApiPagination(req);
-  const query = usersCollection.find({}, { projection: { name: 1, email: 1, role: 1, phoneNumber: 1, department: 1, permissions: 1, impactPoints: 1, status: 1, createdAt: 1, emailVerified: 1 } }).sort({ createdAt: -1 });
+  const query = usersCollection.find({}, { projection: { name: 1, email: 1, role: 1, phoneNumber: 1, department: 1, permissions: 1, impactPoints: 1, isDemo: 1, status: 1, createdAt: 1, emailVerified: 1 } }).sort({ createdAt: -1 });
   if (pagination.enabled) query.skip(pagination.skip).limit(pagination.limit);
   const users = await query.toArray();
   if (pagination.enabled) setApiPaginationTotal(req, res, await usersCollection.countDocuments());
@@ -495,7 +495,7 @@ export async function updateAdminUser(req: Request, res: Response) {
 	await users.updateOne({ _id: user._id }, changes);
 	const updated = await users.findOne(
 		{ _id: user._id },
-		{ projection: { name: 1, email: 1, role: 1, phoneNumber: 1, department: 1, permissions: 1, impactPoints: 1, status: 1, createdAt: 1, emailVerified: 1 } },
+		{ projection: { name: 1, email: 1, role: 1, phoneNumber: 1, department: 1, permissions: 1, impactPoints: 1, isDemo: 1, status: 1, createdAt: 1, emailVerified: 1 } },
 	);
 	if (!updated) return res.status(404).json({ error: "User not found." });
 	const activities = await (await getCollection("Activity")).countDocuments({ userId: user._id });

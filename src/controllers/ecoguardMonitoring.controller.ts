@@ -43,7 +43,7 @@ function privateStation(station: Record<string, any>) {
 function publicStation(station: Record<string, any>) {
 	const coordinates = publicCoordinates(station.location?.coordinates?.coordinates);
 	return {
-		id: String(station._id), stationId: station.stationId, name: station.name, monitoringType: station.monitoringType,
+		id: String(station._id), stationId: station.stationId, name: station.name, monitoringType: station.monitoringType, isDemo: station.isDemo === true,
 		location: { area: station.location?.area ?? "Public monitoring area", city: station.location?.city ?? "", state: station.location?.state ?? "", country: station.location?.country ?? "" },
 		...(coordinates ? { coordinates } : {}), deviceStatus: monitoringStatus(station), lastReadingAt: station.lastValidReadingAt ?? null,
 	};
@@ -95,7 +95,7 @@ async function createEnvironmentalAlert(station: Record<string, any>, threshold:
 		_id: id(), openKey, stationId: String(station._id), stationName: station.name, monitoringType: station.monitoringType,
 		measurementType: threshold.measurementType, observedValue: reading.value, unit: reading.unit, thresholdValue: threshold.value,
 		thresholdMaxValue: threshold.maxValue ?? null, comparison: threshold.comparison, severity: threshold.severity ?? "MEDIUM",
-		status: "ACTIVE", isPublic: false, triggeredAt: now, lastTriggeredAt: reading.observedAt, createdAt: now, updatedAt: now,
+		status: "ACTIVE", isPublic: false, ...(station.isDemo === true ? { isDemo: true } : {}), triggeredAt: now, lastTriggeredAt: reading.observedAt, createdAt: now, updatedAt: now,
 	};
 	try { await alerts.insertOne(alert); }
 	catch (error) { if ((error as { code?: number }).code === 11000) return null; throw error; }
@@ -144,7 +144,7 @@ async function insertReading(station: Record<string, any>, input: Record<string,
 		sourceName: String(input.sourceName ?? (source === "DEVICE" ? station.dataSourceName ?? station.name : source === "MANUAL" ? "Admin manual entry" : "External provider")),
 		eventId: String(input.eventId ?? id()), qualityStatus, qualityNote: String(input.qualityNote ?? "").trim().slice(0, 500),
 		method: String(input.method ?? (checked.measurementType === "AQI" ? "Source-provided AQI" : source === "MANUAL" ? "Manual measurement" : "Sensor measurement")),
-		createdBy: req?.user?.id ?? null, createdAt: now,
+		createdBy: req?.user?.id ?? null, ...(station.isDemo === true ? { isDemo: true } : {}), createdAt: now,
 	};
 	try { await (await getCollection("EnvironmentalReading")).insertOne(reading); }
 	catch (error) { if ((error as { code?: number }).code === 11000) return { conflict: true }; throw error; }
@@ -232,7 +232,7 @@ export async function listWasteMonitoring(req: Request, res: Response) { return 
 
 export async function listPublicAlerts(_req: Request, res: Response) {
 	const rows = await (await getCollection("EnvironmentalAlert")).find({ isPublic: true, status: { $in: [...openAlertStatuses, "RESOLVED"] } }).sort({ triggeredAt: -1 }).limit(100).toArray();
-	return res.json(rows.map((row) => ({ id: String(row._id), stationName: row.stationName, monitoringType: row.monitoringType, measurementType: row.measurementType, observedValue: row.observedValue, thresholdValue: row.thresholdValue, unit: row.unit, severity: row.severity, status: row.status, triggeredAt: row.triggeredAt, updatedAt: row.updatedAt, location: row.publicLocation ?? "Monitoring area" })));
+	return res.json(rows.map((row) => ({ id: String(row._id), stationName: row.stationName, monitoringType: row.monitoringType, measurementType: row.measurementType, observedValue: row.observedValue, thresholdValue: row.thresholdValue, unit: row.unit, severity: row.severity, status: row.status, triggeredAt: row.triggeredAt, updatedAt: row.updatedAt, location: row.publicLocation ?? "Monitoring area", isDemo: row.isDemo === true })));
 }
 
 export async function listPublicEnvironmentalReports(_req: Request, res: Response) {
@@ -241,7 +241,7 @@ export async function listPublicEnvironmentalReports(_req: Request, res: Respons
 }
 
 function publicEnvironmentalReport(row: Record<string, any>) {
-	return { id: String(row._id), title: row.title, summary: row.publicSummary || row.description, sourceType: row.sourceType, sourceName: row.sourceName, measurementDate: row.measurementDate, location: row.publicLocation || "Environmental monitoring area", qualityStatus: row.qualityStatus, measurementIds: row.measurementIds ?? [], sdgNumbers: row.sdgNumbers ?? [], createdAt: row.createdAt };
+	return { id: String(row._id), title: row.title, summary: row.publicSummary || row.description, sourceType: row.sourceType, sourceName: row.sourceName, measurementDate: row.measurementDate, location: row.publicLocation || "Environmental monitoring area", qualityStatus: row.qualityStatus, measurementIds: row.measurementIds ?? [], sdgNumbers: row.sdgNumbers ?? [], createdAt: row.createdAt, isDemo: row.isDemo === true };
 }
 
 export async function getEnvironmentalImpactMap(_req: Request, res: Response) {
@@ -251,7 +251,7 @@ export async function getEnvironmentalImpactMap(_req: Request, res: Response) {
 		(await getCollection("environmentalActivities")).find({}).sort({ verifiedAt: -1 }).limit(300).toArray(),
 		(await getCollection("EnvironmentalAlert")).find({ isPublic: true, status: { $in: openAlertStatuses } }).limit(200).toArray(),
 	]);
-	return res.json({ stations: stations.map(publicStation), observations: observations.map((row) => ({ id: String(row._id), title: row.title, type: row.observationType, location: row.publicLocation || "Community area", coordinates: publicCoordinates(row.location?.coordinates?.coordinates), status: row.status, observedAt: row.observedAt ?? row.createdAt })), activities: activities.map((row) => ({ id: String(row._id), title: row.title, type: row.type, location: row.location, quantity: row.quantity, unit: row.unit, verifiedAt: row.verifiedAt, sdgNumbers: row.sdgNumbers })), alerts: alerts.map((row) => ({ id: String(row._id), stationName: row.stationName, measurementType: row.measurementType, severity: row.severity, location: row.publicLocation || "Monitoring area", triggeredAt: row.triggeredAt })) });
+	return res.json({ stations: stations.map(publicStation), observations: observations.map((row) => ({ id: String(row._id), title: row.title, type: row.observationType, location: row.publicLocation || "Community area", coordinates: publicCoordinates(row.location?.coordinates?.coordinates), status: row.status, observedAt: row.observedAt ?? row.createdAt, isDemo: row.isDemo === true })), activities: activities.map((row) => ({ id: String(row._id), title: row.title, type: row.type, location: row.location, quantity: row.quantity, unit: row.unit, verifiedAt: row.verifiedAt, sdgNumbers: row.sdgNumbers, isDemo: row.isDemo === true })), alerts: alerts.map((row) => ({ id: String(row._id), stationName: row.stationName, measurementType: row.measurementType, severity: row.severity, location: row.publicLocation || "Monitoring area", triggeredAt: row.triggeredAt, isDemo: row.isDemo === true })) });
 }
 
 export async function listAdminStations(_req: Request, res: Response) {
@@ -421,7 +421,7 @@ function observationOwnerView(row: Record<string, any>) {
 	return { ...toApiDocument(fields), location: { area: location?.area ?? "", city: location?.city ?? "", ...(Array.isArray(coordinates) ? { coordinates: { latitude: coordinates[1], longitude: coordinates[0] } } : {}) }, evidenceUrls: evidenceUrls ?? [] };
 }
 function publicObservationView(row: Record<string, any>) {
-	return { id: String(row._id), title: row.title, description: row.publicSummary || row.description, observationType: row.observationType, location: row.publicLocation || row.location?.area || "Community area", sdgNumbers: row.sdgNumbers ?? [], status: row.status, observedAt: row.observedAt ?? row.createdAt, relatedProjectId: row.relatedProjectId, relatedChallengeId: row.relatedChallengeId, communityReportId: row.communityReportId };
+	return { id: String(row._id), title: row.title, description: row.publicSummary || row.description, observationType: row.observationType, location: row.publicLocation || row.location?.area || "Community area", sdgNumbers: row.sdgNumbers ?? [], status: row.status, observedAt: row.observedAt ?? row.createdAt, relatedProjectId: row.relatedProjectId, relatedChallengeId: row.relatedChallengeId, communityReportId: row.communityReportId, isDemo: row.isDemo === true };
 }
 
 export async function createEnvironmentalObservation(req: Request, res: Response) {
@@ -434,10 +434,11 @@ export async function createEnvironmentalObservation(req: Request, res: Response
 	}
 	const coordinates = req.body.latitude !== undefined ? { type: "Point", coordinates: [req.body.longitude, req.body.latitude] } : undefined;
 	const now = new Date();
-	const row = { _id: id(), title: String(req.body.title).trim(), description: String(req.body.description).trim(), observationType: req.body.observationType, location: { area: String(req.body.area).trim(), city: String(req.body.city ?? "").trim(), ...(coordinates ? { coordinates } : {}) }, publicLocation: "", sdgNumbers: [...new Set(req.body.sdgNumbers ?? [])], evidenceUrls, submittedBy: req.user!.id, status: "PENDING_REVIEW", isPublic: false, relatedProjectId: null, relatedChallengeId: null, communityReportId: null, observedAt: validDate(req.body.observedAt) ?? now, createdAt: now, updatedAt: now };
+	const submitter = await (await getCollection("User")).findOne({ _id: req.user!.id }, { projection: { isDemo: 1 } });
+	const row = { _id: id(), title: String(req.body.title).trim(), description: String(req.body.description).trim(), observationType: req.body.observationType, location: { area: String(req.body.area).trim(), city: String(req.body.city ?? "").trim(), ...(coordinates ? { coordinates } : {}) }, publicLocation: "", sdgNumbers: [...new Set(req.body.sdgNumbers ?? [])], evidenceUrls, submittedBy: req.user!.id, ...(submitter?.isDemo === true ? { isDemo: true } : {}), status: "PENDING_REVIEW", isPublic: false, relatedProjectId: null, relatedChallengeId: null, communityReportId: null, observedAt: validDate(req.body.observedAt) ?? now, createdAt: now, updatedAt: now };
 	await (await getCollection("EnvironmentalObservation")).insertOne(row);
 	const admins = await (await getCollection("User")).find({ role: "ADMIN", status: "ACTIVE" }, { projection: { _id: 1 } }).toArray();
-	if (admins.length) await (await getCollection("Notification")).insertMany(admins.map((admin) => ({ _id: id(), userId: String(admin._id), title: "Environmental observation submitted", message: "A student submitted an EcoGuard observation for review.", read: false, createdAt: now })));
+	if (admins.length) await (await getCollection("Notification")).insertMany(admins.map((admin) => ({ _id: id(), userId: String(admin._id), title: "Environmental observation submitted", message: "A student submitted an EcoGuard observation for review.", read: false, ...(row.isDemo ? { isDemo: true } : {}), createdAt: now })));
 	const io = req.app.get("io") as { to?: (room: string) => { emit: (event: string, payload: unknown) => void } } | undefined;
 	io?.to?.("role:ADMIN").emit("ecoguard:observation-submitted", { observationId: String(row._id) });
 	return res.status(201).json(observationOwnerView(row));
@@ -497,7 +498,7 @@ export async function reviewEnvironmentalObservation(req: Request, res: Response
 	const result = await observations.findOne({ _id: current._id });
 	if (!result) return res.status(409).json({ error: "Observation changed while being reviewed." });
 	await recordAdminAction(req.user!.id, `ECOGUARD_OBSERVATION_${status}`, "ENVIRONMENTAL_OBSERVATION", String(result._id), reviewComment);
-	await (await getCollection("Notification")).insertOne({ _id: id(), userId: current.submittedBy, title: "EcoGuard observation reviewed", message: reviewComment, read: false, createdAt: now });
+	await (await getCollection("Notification")).insertOne({ _id: id(), userId: current.submittedBy, title: "EcoGuard observation reviewed", message: reviewComment, read: false, ...(current.isDemo === true ? { isDemo: true } : {}), createdAt: now });
 	const io = req.app.get("io") as { to?: (room: string) => { emit: (event: string, payload: unknown) => void }; emit?: (event: string, payload: unknown) => void } | undefined;
 	io?.to?.(`user:${current.submittedBy}`).emit("ecoguard:observation-reviewed", { observationId: String(result._id), status });
 	if (result.isPublic) io?.emit?.("ecoguard:observation-reviewed", { observationId: String(result._id), status });
@@ -568,9 +569,10 @@ export async function createEnvironmentalReport(req: Request, res: Response) {
 	const now = new Date();
 	const measurementIds = [...new Set(req.body.measurementIds ?? [])];
 	const observationIds = [...new Set(req.body.observationIds ?? [])];
+	const creator = await (await getCollection("User")).findOne({ _id: req.user!.id }, { projection: { isDemo: 1 } });
 	if (measurementIds.length && (await (await getCollection("EnvironmentalReading")).countDocuments({ _id: { $in: measurementIds } })) !== measurementIds.length) return res.status(400).json({ error: "One or more measurement records do not exist." });
 	if (observationIds.length && (await (await getCollection("EnvironmentalObservation")).countDocuments({ _id: { $in: observationIds } })) !== observationIds.length) return res.status(400).json({ error: "One or more observation records do not exist." });
-	const report = { _id: id(), title: String(req.body.title).trim(), description: String(req.body.description).trim(), publicSummary: String(req.body.publicSummary ?? "").trim(), sourceType: req.body.sourceType, sourceName: String(req.body.sourceName).trim(), stationId: req.body.stationId || null, measurementIds, observationIds, measurementDate: validDate(req.body.measurementDate) ?? now, location: String(req.body.location).trim(), publicLocation: String(req.body.publicLocation ?? "").trim(), qualityStatus: req.body.qualityStatus ?? "PROVISIONAL", sdgNumbers: [...new Set(req.body.sdgNumbers ?? [])], status: req.body.status ?? "DRAFT", isPublic: false, createdBy: req.user!.id, createdAt: now, updatedAt: now };
+	const report = { _id: id(), title: String(req.body.title).trim(), description: String(req.body.description).trim(), publicSummary: String(req.body.publicSummary ?? "").trim(), sourceType: req.body.sourceType, sourceName: String(req.body.sourceName).trim(), stationId: req.body.stationId || null, measurementIds, observationIds, measurementDate: validDate(req.body.measurementDate) ?? now, location: String(req.body.location).trim(), publicLocation: String(req.body.publicLocation ?? "").trim(), qualityStatus: req.body.qualityStatus ?? "PROVISIONAL", sdgNumbers: [...new Set(req.body.sdgNumbers ?? [])], status: req.body.status ?? "DRAFT", isPublic: false, createdBy: req.user!.id, ...(creator?.isDemo === true ? { isDemo: true } : {}), createdAt: now, updatedAt: now };
 	await (await getCollection("EnvironmentalReport")).insertOne(report);
 	await recordAdminAction(req.user!.id, "ECOGUARD_REPORT_CREATED", "ENVIRONMENTAL_REPORT", String(report._id), `Created ${report.title}.`);
 	return res.status(201).json(toApiDocument(report));

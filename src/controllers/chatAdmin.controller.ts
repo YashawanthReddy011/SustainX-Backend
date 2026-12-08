@@ -87,7 +87,7 @@ export async function getCommunicationOverview(_req: Request, res: Response) {
 export async function listAdminConversations(_req: Request, res: Response) {
 	const conversations = await (await getCollection("Conversation")).find(
 		{},
-		{ projection: { title: 1, type: 1, groupType: 1, createdBy: 1, createdAt: 1, updatedAt: 1, status: 1, contextId: 1, category: 1 } },
+		{ projection: { title: 1, type: 1, groupType: 1, createdBy: 1, createdAt: 1, updatedAt: 1, status: 1, contextId: 1, category: 1, isDemo: 1 } },
 	).sort({ updatedAt: -1, createdAt: -1 }).limit(200).toArray();
 	const ids = conversations.map((item) => String(item._id));
 	const creatorIds = [...new Set(conversations.map((item) => String(item.createdBy ?? "" )).filter(Boolean))];
@@ -108,6 +108,7 @@ export async function listAdminConversations(_req: Request, res: Response) {
 		createdBy: creatorNames.get(String(item.createdBy ?? "")) ?? "Unknown",
 		createdAt: item.createdAt,
 		status: String(item.status ?? "ACTIVE"),
+		isDemo: item.isDemo === true,
 	})));
 }
 
@@ -115,7 +116,7 @@ export async function getAdminConversation(req: Request, res: Response) {
 	const conversationId = String(req.params.id);
 	const conversation = await (await getCollection("Conversation")).findOne(
 		{ _id: conversationId },
-		{ projection: { title: 1, type: 1, groupType: 1, createdBy: 1, createdAt: 1, updatedAt: 1, status: 1, category: 1, description: 1, visibility: 1, joinPermission: 1, messagePermission: 1, groupAdminIds: 1 } },
+		{ projection: { title: 1, type: 1, groupType: 1, createdBy: 1, createdAt: 1, updatedAt: 1, status: 1, category: 1, description: 1, visibility: 1, joinPermission: 1, messagePermission: 1, groupAdminIds: 1, isDemo: 1 } },
 	);
 	if (!conversation) return res.status(404).json({ error: "Conversation not found." });
 	await recordChatAuditAction(req.user!.id, "CONVERSATION_METADATA_ACCESSED", "CONVERSATION", conversationId);
@@ -124,7 +125,7 @@ export async function getAdminConversation(req: Request, res: Response) {
 	const users = userIds.length ? await (await getCollection("User")).find({ _id: { $in: userIds } }, { projection: { name: 1, role: 1 } }).toArray() : [];
 	const usersById = new Map(users.map((item) => [String(item._id), item]));
 	return res.json({
-		conversation: { id: String(conversation._id), name: String(conversation.title || conversation.type), type: conversation.groupType ?? conversation.type, status: conversation.status ?? "ACTIVE", createdAt: conversation.createdAt, createdBy: String(conversation.createdBy ?? ""), category: conversation.category, description: conversation.description, visibility: conversation.visibility, joinPermission: conversation.joinPermission, messagePermission: conversation.messagePermission, groupAdminIds: Array.isArray(conversation.groupAdminIds) ? conversation.groupAdminIds : [] },
+		conversation: { id: String(conversation._id), name: String(conversation.title || conversation.type), type: conversation.groupType ?? conversation.type, status: conversation.status ?? "ACTIVE", createdAt: conversation.createdAt, createdBy: String(conversation.createdBy ?? ""), category: conversation.category, description: conversation.description, visibility: conversation.visibility, joinPermission: conversation.joinPermission, messagePermission: conversation.messagePermission, groupAdminIds: Array.isArray(conversation.groupAdminIds) ? conversation.groupAdminIds : [], isDemo: conversation.isDemo === true },
 		members: memberRows.map((item) => ({ id: String(item.userId), name: usersById.get(String(item.userId))?.name ?? "Unknown", role: usersById.get(String(item.userId))?.role ?? "UNKNOWN", joinedAt: item.joinedAt })),
 	});
 }

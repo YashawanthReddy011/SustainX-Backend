@@ -593,7 +593,7 @@ export async function sendConversationMessage(userId: string, conversationId: st
 		}
   }
 
-  const user = await (await getCollection("User")).findOne({ _id: userId, status: "ACTIVE", emailVerified: true }, { projection: { name: 1, role: 1, avatarUrl: 1 } });
+  const user = await (await getCollection("User")).findOne({ _id: userId, status: "ACTIVE", emailVerified: true }, { projection: { name: 1, role: 1, avatarUrl: 1, isDemo: 1 } });
   if (!user) throw new ChatServiceError(401, "User not found.");
   if (clientMessageId) {
     const prior = await (await getCollection("Message")).findOne({ userId, conversationId, clientMessageId });
@@ -605,6 +605,7 @@ export async function sendConversationMessage(userId: string, conversationId: st
     ...(attachment ? { attachmentId, attachmentPublicId: attachment.publicId, attachmentResourceType: attachment.resourceType, attachmentFormat: attachment.format, attachmentType: attachment.mimeType.startsWith("image/") ? "IMAGE" : "FILE", attachmentName: attachment.fileName, attachmentMimeType: attachment.mimeType, attachmentSize: attachment.size } : {}),
     ...(clientMessageId ? { clientMessageId } : {}),
     moderationStatus: "VISIBLE", createdAt: new Date(),
+    ...(user.isDemo === true || conversation.isDemo === true ? { isDemo: true } : {}),
   };
   try {
     await (await getCollection("Message")).insertOne(message);
@@ -627,7 +628,7 @@ export async function sendConversationMessage(userId: string, conversationId: st
       await (await getCollection("Notification")).insertMany(notificationTargets.map((recipientId) => ({
         _id: randomUUID(), userId: recipientId, title: conversation.title || user.name || "New message",
         message: content ? `${user.name}: ${content.slice(0, 140)}` : `${user.name} shared ${attachment?.mimeType?.startsWith("image/") ? "an image" : "a file"}.`,
-        conversationId, chatMessageId: message._id, createdAt: message.createdAt, read: false,
+        conversationId, chatMessageId: message._id, createdAt: message.createdAt, read: false, ...(message.isDemo === true ? { isDemo: true } : {}),
       })));
     } catch (error) {
       logger.error("Chat message was saved but notification records could not be created.", logger.formatError(error));

@@ -168,7 +168,7 @@ export async function listChallenges(req: Request, res: Response) {
 	const ids = items.map((item) => String(item._id));
 	const rows = await participantRows(ids);
 	const [userActivities, pointTransactions] = req.user && ids.length ? await Promise.all([
-		(await getCollection("Activity")).find({ userId: req.user.id, challengeId: { $in: ids }, isDemo: { $ne: true } }, { projection: { _id: 1, challengeId: 1, title: 1, description: 1, status: 1, points: 1, quantity: 1, evidenceUrl: 1, evidenceUrls: 1, measurableResult: 1, completionDate: 1, completedTaskIds: 1, reviewNote: 1, createdAt: 1, reviewedAt: 1 } }).sort({ createdAt: -1 }).toArray(),
+		(await getCollection("Activity")).find({ userId: req.user.id, challengeId: { $in: ids } }, { projection: { _id: 1, challengeId: 1, title: 1, description: 1, status: 1, points: 1, quantity: 1, evidenceUrl: 1, evidenceUrls: 1, measurableResult: 1, completionDate: 1, completedTaskIds: 1, reviewNote: 1, createdAt: 1, reviewedAt: 1, isDemo: 1 } }).sort({ createdAt: -1 }).toArray(),
 		(await getCollection("PointsTransaction")).find({ userId: req.user.id, sourceType: "CHALLENGE_COMPLETED", sourceId: { $in: ids } }, { projection: { sourceId: 1, points: 1 } }).toArray(),
 	]) : [[], []];
 	const activitiesByChallenge = new Map<string, Array<Record<string, any>>>();
@@ -230,7 +230,7 @@ export async function getAdminChallengeStats(_req: Request, res: Response) {
 	const items = await (await getCollection("Challenge")).find(adminChallengeFilter(), { projection: { _id: 1, status: 1, startDate: 1, endDate: 1, deadline: 1, durationDays: 1, createdAt: 1, isPublished: 1 } }).toArray();
 	const allIds = items.map((item) => String(item._id));
 	const publicIds = items.filter((item) => publicStatuses.includes(String(item.status).toUpperCase()) && item.isPublished !== false).map((item) => String(item._id));
-	const pendingSubmissions = allIds.length ? await (await getCollection("Activity")).countDocuments({ challengeId: { $in: allIds }, status: { $in: ["PENDING", "NEEDS_INFO"] }, isDemo: { $ne: true } }) : 0;
+	const pendingSubmissions = allIds.length ? await (await getCollection("Activity")).countDocuments({ challengeId: { $in: allIds }, status: { $in: ["PENDING", "NEEDS_INFO"] } }) : 0;
 	const stats = { total: items.length, drafts: 0, pendingReview: 0, published: publicIds.length, active: 0, upcoming: 0, completed: 0, expired: 0, archived: 0, pendingSubmissions };
 	for (const challenge of items) {
 		const status = String(challenge.status ?? "DRAFT").toUpperCase();
@@ -252,7 +252,7 @@ export async function getAdminChallengeSubmissions(req: Request, res: Response) 
 	const challengeId = String(req.params.id);
 	const challenge = await (await getCollection("Challenge")).findOne({ _id: challengeId, ...adminChallengeFilter() });
 	if (!challenge) return res.status(404).json({ error: "Challenge not found." });
-	const rows = await (await getCollection("Activity")).find({ challengeId, isDemo: { $ne: true } }).sort({ createdAt: -1 }).toArray();
+	const rows = await (await getCollection("Activity")).find({ challengeId }).sort({ createdAt: -1 }).toArray();
 	const userIds = [...new Set(rows.map((row) => String(row.userId ?? "")).filter(Boolean))];
 	const users = userIds.length ? await (await getCollection("User")).find({ _id: { $in: userIds } }, { projection: { name: 1, email: 1 } }).toArray() : [];
 	const userMap = new Map(users.map((user) => [String(user._id), user]));
@@ -260,7 +260,7 @@ export async function getAdminChallengeSubmissions(req: Request, res: Response) 
 }
 
 export async function getAllAdminChallengeSubmissions(_req: Request, res: Response) {
-	const rows = await (await getCollection("Activity")).find({ challengeId: { $exists: true, $nin: [null, ""] }, isDemo: { $ne: true } }).sort({ createdAt: -1 }).limit(500).toArray();
+	const rows = await (await getCollection("Activity")).find({ challengeId: { $exists: true, $nin: [null, ""] } }).sort({ createdAt: -1 }).limit(500).toArray();
 	const challengeIds = [...new Set(rows.map((row) => String(row.challengeId)))];
 	const studentIds = [...new Set(rows.map((row) => String(row.userId ?? "")).filter(Boolean))];
 	const [challenges, students] = await Promise.all([
@@ -292,7 +292,7 @@ export async function reviewChallengeSubmission(req: Request, res: Response) {
 	const challenge = await (await getCollection("Challenge")).findOne({ _id: challengeId, ...adminChallengeFilter() });
 	if (!challenge) return res.status(404).json({ error: "Challenge not found." });
 	const submissionId = String(req.params.submissionId);
-	const submission = await (await getCollection("Activity")).findOne({ _id: submissionId, challengeId, status: { $in: ["PENDING", "NEEDS_INFO"] }, isDemo: { $ne: true } });
+	const submission = await (await getCollection("Activity")).findOne({ _id: submissionId, challengeId, status: { $in: ["PENDING", "NEEDS_INFO"] } });
 	if (!submission) return res.status(404).json({ error: "Pending challenge submission was not found." });
 	const status = String(req.body.status).toUpperCase();
 	let reviewed: Record<string, any> | null;
@@ -333,8 +333,8 @@ export async function getChallenge(req: Request, res: Response) {
 		: challenge.relatedProjectId ? [String(challenge.relatedProjectId)] : [];
 	const [rows, userActivities, relatedProjects, organizer, taskProgress, completionReward] = await Promise.all([
 		participantRows([String(challenge._id)]),
-		req.user ? (await getCollection("Activity")).find({ challengeId, userId: req.user.id, isDemo: { $ne: true } }).sort({ createdAt: -1 }).toArray() : Promise.resolve([]),
-		relatedProjectIds.length ? (await getCollection("Project")).find({ _id: { $in: relatedProjectIds }, status: { $in: ["PUBLISHED", "ACTIVE", "COMPLETED"] }, visibility: { $ne: "PRIVATE" }, isPublished: { $ne: false }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, isDemo: { $ne: true } }, { projection: { title: 1, description: 1, imageUrl: 1 } }).toArray() : Promise.resolve([]),
+		req.user ? (await getCollection("Activity")).find({ challengeId, userId: req.user.id }).sort({ createdAt: -1 }).toArray() : Promise.resolve([]),
+		relatedProjectIds.length ? (await getCollection("Project")).find({ _id: { $in: relatedProjectIds }, status: { $in: ["PUBLISHED", "ACTIVE", "COMPLETED"] }, visibility: { $ne: "PRIVATE" }, isPublished: { $ne: false }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, ...(process.env.NODE_ENV === "production" ? { isDemo: { $ne: true } } : {}) }, { projection: { title: 1, description: 1, imageUrl: 1 } }).toArray() : Promise.resolve([]),
 		challenge.createdBy ? (await getCollection("User")).findOne({ _id: String(challenge.createdBy) }, { projection: { name: 1 } }) : Promise.resolve(null),
 		req.user ? (await getCollection("ChallengeTaskProgress")).find({ challengeId, userId: req.user.id }).toArray() : Promise.resolve([]),
 		req.user ? (await getCollection("PointsTransaction")).findOne({ userId: req.user.id, sourceType: "CHALLENGE_COMPLETED", sourceId: challengeId }, { projection: { points: 1 } }) : Promise.resolve(null),
@@ -377,8 +377,10 @@ export async function updateChallengeTaskProgress(req: Request, res: Response) {
 	if (lockedSubmission) return res.status(409).json({ error: "Activity tracking is locked while a submission is under review." });
 	const now = new Date();
 	const completed = req.body.completed === true;
+	const submitter = await (await getCollection("User")).findOne({ _id: userId }, { projection: { isDemo: 1 } });
 	const progress = {
 		challengeId, userId, taskId: task.id,
+		...(challenge.isDemo === true || submitter?.isDemo === true ? { isDemo: true } : {}),
 		completed,
 		status: completed ? "SELF_REPORTED" : "NOT_STARTED",
 		description: String(req.body.description ?? "").trim(),
@@ -388,12 +390,12 @@ export async function updateChallengeTaskProgress(req: Request, res: Response) {
 	};
 	await (await getCollection("ChallengeTaskProgress")).updateOne(
 		{ challengeId, userId, taskId: task.id },
-		{ $set: progress, $setOnInsert: { _id: randomUUID(), createdAt: now } },
+		{ $set: progress, $setOnInsert: { _id: randomUUID(), createdAt: now, ...(challenge.isDemo === true || submitter?.isDemo === true ? { isDemo: true } : {}) } },
 		{ upsert: true },
 	);
 	await (await getCollection("ChallengeParticipation")).updateOne(
 		{ challengeId, userId },
-		{ $set: { status: completed ? "IN_PROGRESS" : (participation?.status ?? "JOINED"), updatedAt: now }, $setOnInsert: { _id: randomUUID(), progress: 0, joinedAt: now, createdAt: now } },
+		{ $set: { status: completed ? "IN_PROGRESS" : (participation?.status ?? "JOINED"), updatedAt: now }, $setOnInsert: { _id: randomUUID(), progress: 0, joinedAt: now, createdAt: now, ...(challenge.isDemo === true || submitter?.isDemo === true ? { isDemo: true } : {}) } },
 		{ upsert: true },
 	);
 	return res.json({ ...toApiDocument(progress), message: completed ? "Self-reported progress saved. Admin verification is still required." : "Activity marked as not started." });
@@ -405,7 +407,7 @@ export async function resubmitChallengeSubmission(req: Request, res: Response) {
 	if (computedStatus(challenge) !== "ACTIVE") return res.status(409).json({ error: "This challenge is no longer accepting submissions." });
 	const challengeId = String(challenge._id);
 	const userId = req.user!.id;
-	const submission = await (await getCollection("Activity")).findOne({ _id: String(req.params.submissionId), challengeId, userId, status: "NEEDS_INFO", isDemo: { $ne: true } });
+	const submission = await (await getCollection("Activity")).findOne({ _id: String(req.params.submissionId), challengeId, userId, status: "NEEDS_INFO" });
 	if (!submission) return res.status(404).json({ error: "Submission requiring changes was not found." });
 	const participation = await (await getCollection("ChallengeParticipation")).findOne({ challengeId, userId, status: { $ne: "WITHDRAWN" } });
 	const legacyJoined = Array.isArray(challenge.joinedUserIds) && challenge.joinedUserIds.includes(userId);
@@ -440,6 +442,7 @@ export async function joinChallenge(req: Request, res: Response) {
 
 	const userId = req.user!.id;
 	const challengeId = String(challenge._id);
+	const participantUser = await (await getCollection("User")).findOne({ _id: userId }, { projection: { isDemo: 1 } });
 	const legacyIds = Array.isArray(challenge.joinedUserIds) ? challenge.joinedUserIds : [];
 	const participations = await getCollection("ChallengeParticipation");
 	const existing = await participations.findOne({ challengeId, userId });
@@ -467,7 +470,7 @@ export async function joinChallenge(req: Request, res: Response) {
 		} else if (!existing) {
 			const result = await participations.updateOne(
 				{ challengeId, userId },
-				{ $setOnInsert: { _id: randomUUID(), challengeId, userId, status: "JOINED", progress: 0, joinedAt: new Date(), createdAt: new Date() } },
+				{ $setOnInsert: { _id: randomUUID(), challengeId, userId, status: "JOINED", progress: 0, joinedAt: new Date(), createdAt: new Date(), ...(challenge.isDemo === true || participantUser?.isDemo === true ? { isDemo: true } : {}) } },
 				{ upsert: true },
 			);
 			newlyJoined = result.upsertedCount > 0;
@@ -534,7 +537,7 @@ export async function createChallenge(req: Request, res: Response) {
 	if (startDate >= endDate) return res.status(400).json({ error: "The end date must be after the start date." });
 	const relatedProjectIds = [...new Set(Array.isArray(req.body.relatedProjectIds) ? req.body.relatedProjectIds.map(String) : req.body.relatedProjectId ? [String(req.body.relatedProjectId)] : [])];
 	if (relatedProjectIds.length) {
-		const relatedCount = await (await getCollection("Project")).countDocuments({ _id: { $in: relatedProjectIds }, status: { $in: ["PUBLISHED", "ACTIVE", "COMPLETED"] }, visibility: { $ne: "PRIVATE" }, isPublished: { $ne: false }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, isDemo: { $ne: true } });
+		const relatedCount = await (await getCollection("Project")).countDocuments({ _id: { $in: relatedProjectIds }, status: { $in: ["PUBLISHED", "ACTIVE", "COMPLETED"] }, visibility: { $ne: "PRIVATE" }, isPublished: { $ne: false }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, ...(process.env.NODE_ENV === "production" ? { isDemo: { $ne: true } } : {}) });
 		if (relatedCount !== relatedProjectIds.length) return res.status(400).json({ error: "Choose only published public projects to relate to this challenge." });
 	}
 	const slugBase = String(req.body.title).toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 100) || "challenge";
@@ -596,7 +599,7 @@ export async function updateChallenge(req: Request, res: Response) {
 			: undefined;
 	if (selectedRelatedIds) {
 		if (selectedRelatedIds.length) {
-			const relatedCount = await (await getCollection("Project")).countDocuments({ _id: { $in: selectedRelatedIds }, status: { $in: ["PUBLISHED", "ACTIVE", "COMPLETED"] }, visibility: { $ne: "PRIVATE" }, isPublished: { $ne: false }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, isDemo: { $ne: true } });
+			const relatedCount = await (await getCollection("Project")).countDocuments({ _id: { $in: selectedRelatedIds }, status: { $in: ["PUBLISHED", "ACTIVE", "COMPLETED"] }, visibility: { $ne: "PRIVATE" }, isPublished: { $ne: false }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, ...(process.env.NODE_ENV === "production" ? { isDemo: { $ne: true } } : {}) });
 			if (relatedCount !== selectedRelatedIds.length) return res.status(400).json({ error: "Choose only published public projects to relate to this challenge." });
 		}
 		update.relatedProjectIds = selectedRelatedIds;

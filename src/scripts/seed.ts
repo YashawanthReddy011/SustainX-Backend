@@ -1,18 +1,22 @@
-import { closeMongoDB, connectToMongoDB, getCollection } from "../config/db";
+import { closeMongoDB, connectToMongoDB, getCollection, getMongoClient } from "../config/db";
 import { sdgs } from "../data/sdgs";
 import { ensureAuthIndexes } from "../middleware/auth";
 import { hashPassword } from "../utils/password";
 import { DEFAULT_HOME_PAGE_CONTENT } from "../controllers/homePage.controller";
+import { ADMIN_PERMISSIONS } from "../utils/adminPermissions";
+import { activityRewardPoints, awardPointsInTransaction, ensureRewardIndexes, getRewardRules } from "../services/reward.service";
 import type { Document } from "mongodb";
 
 const demoStudentId = "demo-student";
+const demoPeerStudentId = "demo-student-peer";
 const demoAdminId = "demo-admin";
 const demoCommunityId = "demo-community";
 const demoUsers = [
-  { _id: demoAdminId, name: "Demo Admin", email: "admin@sustainx.local", role: "ADMIN" },
-  { _id: demoStudentId, name: "Demo Student", email: "student@sustainx.local", role: "STUDENT" },
+  { _id: demoStudentId, name: "Demo Student", email: "student@sustainx.local", role: "STUDENT", studentProfile: { collegeName: "SustainX Demo Campus", department: "Environmental Studies", semester: 4, studentId: "DEMO-STU-001" } },
+  { _id: demoPeerStudentId, name: "Demo Student Teammate", email: "student.peer@sustainx.local", role: "STUDENT", studentProfile: { collegeName: "SustainX Demo Campus", department: "Environmental Studies", semester: 3, studentId: "DEMO-STU-002" } },
   { _id: demoCommunityId, name: "Demo Community", email: "community@sustainx.local", role: "COMMUNITY" },
 ];
+const demoAdmin = { _id: demoAdminId, name: "Demo Admin", email: "admin@sustainx.local", role: "ADMIN" };
 
 interface DemoSeedDocument extends Document {
 	_id: string;
@@ -36,21 +40,15 @@ async function upsertDemo(collectionName: string, document: Record<string, unkno
   if (existing && existing.isDemo !== true) {
     throw new Error(`Refusing to overwrite non-demo ${collectionName} record "${id}".`);
   }
+  if (existing) return;
   const { _id: _ignored, ...fields } = document;
   const demoFields = { ...fields, isDemo: true };
-  if (existing) {
-    const updated = await collection.updateOne({ _id: id, isDemo: true }, { $set: demoFields });
-    if (!updated.matchedCount) throw new Error(`Demo record "${id}" changed during seeding; retry the seed.`);
-    return;
-  }
   try {
     await collection.insertOne({ _id: id, ...demoFields });
   } catch (error) {
     if (!(typeof error === "object" && error !== null && "code" in error && error.code === 11000)) throw error;
     const racedDemo = await collection.findOne({ _id: id, isDemo: true }, { projection: { _id: 1 } });
     if (!racedDemo) throw error;
-    const updated = await collection.updateOne({ _id: id, isDemo: true }, { $set: demoFields });
-    if (!updated.matchedCount) throw new Error(`Demo record "${id}" changed during seeding; retry the seed.`);
   }
 }
 
@@ -79,8 +77,12 @@ async function main() {
 
   await connectToMongoDB();
   await ensureAuthIndexes();
+  await ensureRewardIndexes();
   const users = await getCollection("User");
-  for (const user of demoUsers) {
+  const existingAdmin = await users.findOne({ role: "ADMIN", status: "ACTIVE" }, { projection: { _id: 1 } });
+  const seedAdminId = existingAdmin ? String(existingAdmin._id) : demoAdminId;
+  const seedUsers = existingAdmin ? demoUsers : [demoAdmin, ...demoUsers];
+  for (const user of seedUsers) {
     const existingId = await users.findOne({ _id: user._id }, { projection: { isDemo: 1 } });
     if (existingId && existingId.isDemo !== true) throw new Error(`Refusing to overwrite non-demo User record "${user._id}".`);
     const existingEmail = await users.findOne({ email: { $regex: `^${user.email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, $options: "i" } }, { projection: { _id: 1 } });
@@ -88,6 +90,7 @@ async function main() {
   }
   const collection = await getCollection("Sdg");
   const seededAt = new Date();
+  const demoVerifiedActivityPoints = activityRewardPoints(5, await getRewardRules());
 
   for (const sdg of sdgs) {
     await collection.updateOne(
@@ -115,11 +118,12 @@ async function main() {
   }
 
   const passwordHash = await hashPassword(demoPassword);
-  for (const user of demoUsers) {
+  for (const user of seedUsers) {
     const { _id, ...fields } = user;
     await upsertDemo("User", {
       _id,
       ...fields,
+      ...(user.role === "ADMIN" ? { permissions: [...ADMIN_PERMISSIONS] } : {}),
       passwordHash,
       emailVerified: true,
       tokenVersion: 0,
@@ -149,8 +153,8 @@ async function main() {
       ...challenge,
       status: "ACTIVE",
       isPublished: true,
-      joinedUserIds: [demoStudentId],
-      participants: 1,
+      joinedUserIds: [demoStudentId, ...(index === 0 ? [demoPeerStudentId] : [])],
+      participants: index === 0 ? 2 : 1,
       tasks,
       createdAt: seededAt,
       updatedAt: seededAt,
@@ -168,6 +172,18 @@ async function main() {
       createdAt: seededAt,
       updatedAt: seededAt,
     });
+    if (index === 0) {
+      await upsertDemo("ChallengeParticipation", {
+        _id: `demo-participation-${challenge._id}-${demoPeerStudentId}`,
+        challengeId: challenge._id,
+        userId: demoPeerStudentId,
+        status: "JOINED",
+        progress: 0,
+        joinedAt: seededAt,
+        createdAt: seededAt,
+        updatedAt: seededAt,
+      });
+    }
   }
 
   const demoProjects = [
@@ -176,6 +192,7 @@ async function main() {
     { _id: "zero-waste-campus", title: "Waste-Smart Campus", description: "DEMO PROJECT - A sample project for waste sorting, reuse and responsible disposal.", problem: "Mixed waste makes campus recycling and disposal less effective.", objective: "Make waste sorting easier to understand and follow.", solution: "Map waste stations and run a practical sorting awareness drive.", expectedImpact: "More informed waste handling across participating campus spaces.", category: "Environment", sdgNumbers: [11, 12], skillsRequired: ["Research", "Teamwork"] },
     { _id: "every-drop-counts", title: "Every Drop Counts", description: "DEMO PROJECT - A sample project for water conservation awareness and careful leak reporting.", problem: "Small leaks and avoidable water use can go unnoticed.", objective: "Help the campus identify water-saving opportunities.", solution: "Share conservation guidance and a safe process for reporting leaks.", expectedImpact: "Greater awareness of water conservation opportunities.", category: "Water Conservation", sdgNumbers: [6], skillsRequired: ["Observation", "Communication"] },
     { _id: "campus-tree-revival", title: "Native Tree Care", description: "DEMO PROJECT - A sample project focused on native trees, aftercare and local biodiversity.", problem: "Young trees and green spaces need ongoing care to thrive.", objective: "Promote informed planting and care of native trees.", solution: "Create a care plan and learning materials for campus green spaces.", expectedImpact: "Better awareness of native species and tree aftercare.", category: "Environment", sdgNumbers: [13, 15], skillsRequired: ["Ecology", "Planning"] },
+    { _id: "smart-water-conservation-system", title: "Smart Water Conservation System", description: "DEMO PROJECT - A student proposal for monitoring campus water use, finding leaks and testing practical conservation steps. Admin approval is required before project work is available.", problem: "Campus water waste is difficult to spot without consistent observation and clear reporting.", objective: "Help students and facilities teams identify water-saving opportunities.", solution: "Combine careful observations, water-use readings and an action plan for conservation.", expectedImpact: "A clearer, reviewable process for finding and addressing campus water waste.", category: "Water Conservation", sdgNumbers: [6], skillsRequired: ["Observation", "Data analysis", "Teamwork"], status: "PENDING", approvalStatus: "PENDING_REVIEW", visibility: "PUBLIC", isPublished: false },
   ];
   const projectIds = demoProjects.map((project) => project._id);
   for (const project of demoProjects) {
@@ -187,10 +204,10 @@ async function main() {
       ownerId: demoStudentId,
       ownerName: "Demo Student",
       memberIds: [demoStudentId],
-      status: "PUBLISHED",
-      approvalStatus: "APPROVED",
-      visibility: "PUBLIC",
-      isPublished: true,
+      status: project.status ?? "PUBLISHED",
+      approvalStatus: project.approvalStatus ?? "APPROVED",
+      visibility: project.visibility ?? "PUBLIC",
+      isPublished: project.isPublished ?? true,
       teamSize: 8,
       objectives: [project.objective],
       location: "Demo campus",
@@ -212,6 +229,78 @@ async function main() {
       updatedAt: seededAt,
     });
   }
+  await upsertDemo("ProjectMembership", {
+    _id: `demo-membership-${demoProjects[0]._id}-${demoPeerStudentId}`,
+    projectId: demoProjects[0]._id,
+    userId: demoPeerStudentId,
+    role: "MEMBER",
+    status: "PENDING",
+    requestedAt: seededAt,
+    createdAt: seededAt,
+    updatedAt: seededAt,
+  });
+
+  const projectMilestones = [
+    { _id: "demo-milestone-smart-water-audit", projectId: "smart-water-conservation-system", title: "Map campus water use", description: "Record approved locations and review existing water-use information.", status: "PENDING", assignedTo: demoStudentId, dueDate: new Date(seededAt.getTime() + 14 * 86_400_000) },
+    { _id: "demo-milestone-smart-water-action", projectId: "smart-water-conservation-system", title: "Review conservation options", description: "Prepare practical conservation steps for administrator review.", status: "PENDING", assignedTo: demoStudentId, dueDate: new Date(seededAt.getTime() + 30 * 86_400_000) },
+    { _id: "demo-milestone-water-awareness", projectId: "every-drop-counts", title: "Share water-saving guidance", description: "Prepare clear water conservation information for the campus community.", status: "IN_PROGRESS", assignedTo: demoStudentId, dueDate: new Date(seededAt.getTime() + 14 * 86_400_000) },
+  ];
+  for (const milestone of projectMilestones) {
+    await upsertDemo("ProjectMilestone", { ...milestone, createdBy: demoStudentId, createdAt: seededAt, updatedAt: seededAt });
+  }
+
+  await upsertDemo("ProjectMilestone", {
+    _id: "demo-milestone-native-tree-care", projectId: "campus-tree-revival", title: "Record tree aftercare", description: "Complete a simulated follow-up observation for administrator review.", status: "COMPLETED", assignedTo: demoStudentId, completedAt: seededAt, createdBy: demoStudentId, createdAt: seededAt, updatedAt: seededAt,
+  });
+  const verifiedDemoActivityId = "demo-activity-verified-tree-care";
+  await upsertDemo("Activity", {
+    _id: verifiedDemoActivityId, title: "Native tree care follow-up", description: "DEMO VERIFIED - Simulated follow-up record reviewed by the demo workflow administrator.", location: "Demo green space", quantity: 5, points: demoVerifiedActivityPoints,
+    userId: demoStudentId, sdgId: 15, projectId: "campus-tree-revival", category: "Project Evidence", status: "VERIFIED", reviewedBy: seedAdminId, reviewedAt: seededAt,
+    reviewNote: "Simulated reviewed example; excluded from real-world impact totals.", reviewHistory: [{ status: "VERIFIED", note: "Simulated reviewed example.", reviewedBy: seedAdminId, createdAt: seededAt }], createdAt: seededAt,
+  });
+  await upsertDemo("ProjectEvidence", {
+    _id: "demo-project-evidence-tree-care", projectId: "campus-tree-revival", milestoneId: "demo-milestone-native-tree-care", submittedBy: demoStudentId,
+    description: "DEMO VERIFIED - Simulated tree-care follow-up evidence reviewed by an administrator.", files: [], sdgNumbers: [15], status: "APPROVED", activityId: verifiedDemoActivityId,
+    reviewedBy: seedAdminId, reviewedAt: seededAt, reviewComment: "Simulated reviewed example.", createdAt: seededAt, updatedAt: seededAt,
+  });
+  const verifiedDemoActivity = await (await getCollection("Activity")).findOne({ _id: verifiedDemoActivityId, isDemo: true, status: "VERIFIED" });
+  if (verifiedDemoActivity) {
+    const session = (await getMongoClient()).startSession();
+    try {
+      await session.withTransaction(async () => {
+        const current = await (await getCollection("Activity")).findOne({ _id: verifiedDemoActivityId, isDemo: true, status: "VERIFIED" }, { session });
+        if (!current) return;
+        await awardPointsInTransaction({
+          userId: demoStudentId, points: Number(current.points ?? demoVerifiedActivityPoints),
+          reason: "Verified activity: Native tree care follow-up", sourceType: "ACTIVITY_VERIFIED",
+          sourceId: verifiedDemoActivityId, session, isDemo: true,
+        });
+      });
+    } finally {
+      await session.endSession();
+    }
+  }
+
+  const evidenceActivityId = "demo-activity-water-evidence";
+  await upsertDemo("Activity", {
+    _id: evidenceActivityId, title: "Water conservation planning", description: "DEMO SUBMISSION - Review a campus water-saving opportunity and record a practical next step.", location: "Demo campus", quantity: 1, points: 0,
+    userId: demoStudentId, sdgId: 6, projectId: "every-drop-counts", category: "Project Evidence", status: "PENDING", createdAt: seededAt, reviewedAt: null, reviewNote: null,
+  });
+  await upsertDemo("ProjectEvidence", {
+    _id: "demo-project-evidence-water", projectId: "every-drop-counts", milestoneId: "demo-milestone-water-awareness", submittedBy: demoStudentId,
+    description: "DEMO SUBMISSION - Sample pending evidence for review. Replace this with evidence uploaded through the student workspace before using it as a real demonstration.",
+    files: [], sdgNumbers: [6], status: "PENDING", activityId: evidenceActivityId, createdAt: seededAt, updatedAt: seededAt,
+  });
+
+  await upsertDemo("ChallengeTaskProgress", {
+    _id: `demo-task-progress-${demoChallenges[1]._id}-${demoStudentId}-${demoChallenges[1]._id}-learn`,
+    challengeId: demoChallenges[1]._id, userId: demoStudentId, taskId: `${demoChallenges[1]._id}-learn`, completed: true, status: "SELF_REPORTED",
+    description: "DEMO PROGRESS - Reviewed the challenge guidance and prepared an action plan.", evidenceUrls: [], completedAt: seededAt, updatedAt: seededAt,
+  });
+  await upsertDemo("Activity", {
+    _id: "demo-challenge-submission-water", title: "Every Drop Counts action plan", description: "DEMO SUBMISSION - Sample water conservation action awaiting administrator review.", location: "Demo campus", evidenceUrl: "", quantity: 1, points: 0,
+    userId: demoStudentId, sdgId: 6, challengeId: demoChallenges[1]._id, status: "PENDING", completedTaskIds: [`${demoChallenges[1]._id}-learn`], measurableResult: "Prepared one water-saving action plan for review.", completionDate: seededAt, createdAt: seededAt, reviewedAt: null, reviewNote: null,
+  });
 
   const demoReports = [
     { _id: "report-open-drainage", title: "DEMO - Community health awareness", description: "DEMO SAMPLE - A community learning session is proposed to share trusted health and wellbeing resources.", category: "Community Safety and Accessibility", location: "Demo community centre", sdgNumbers: [3], status: "PENDING_REVIEW" },
@@ -219,12 +308,14 @@ async function main() {
     { _id: "report-street-light", title: "DEMO - Waste sorting information", description: "DEMO SAMPLE - This example suggests clearer waste-sorting information near campus bins.", category: "Waste Management", location: "Demo campus", sdgNumbers: [11, 12], status: "PENDING_REVIEW" },
     { _id: "demo-report-water-use", title: "DEMO - Water conservation awareness", description: "DEMO SAMPLE - This example proposes water-saving guidance and a safe way to report visible leaks.", category: "Water Problems", location: "Demo campus", sdgNumbers: [6], status: "PENDING_REVIEW" },
     { _id: "demo-report-tree-care", title: "DEMO - Native tree aftercare", description: "DEMO SAMPLE - This example asks for educational information about caring for native trees.", category: "Tree and Green Cover", location: "Demo green space", sdgNumbers: [13, 15], status: "PENDING_REVIEW" },
+    { _id: "demo-report-approved-water", title: "DEMO - Water conservation information", description: "DEMO SAMPLE - An approved public example sharing practical water conservation guidance for campus visitors.", category: "Water Problems", location: "Demo campus", publicLocation: "Demo campus area", sdgNumbers: [6], status: "APPROVED", createdBy: demoCommunityId },
   ];
   for (const report of demoReports) {
     await upsertDemo("CommunityReport", {
       ...report,
       priority: "LOW",
-      createdBy: demoCommunityId,
+      createdBy: report.createdBy ?? (report._id === "report-open-drainage" ? demoStudentId : demoCommunityId),
+      publicLocation: report.publicLocation ?? "",
       createdAt: seededAt,
       updatedAt: seededAt,
       statusHistory: [],
@@ -276,6 +367,47 @@ async function main() {
     });
   }
 
+  const environmentalStationId = "demo-monitoring-station-air";
+  await upsertDemo("MonitoringStation", {
+    _id: environmentalStationId, stationId: "DEMO-AIR-01", name: "Demo Campus Air Station", monitoringType: "AIR",
+    location: { area: "Demo campus", city: "Demo City", state: "Demo State", country: "Demo Country", coordinates: { type: "Point", coordinates: [77.5946, 12.9716] } },
+    dataSourceId: null, dataSourceName: "Simulated demonstration reading", sourceType: "MANUAL", status: "ACTIVE", publicListing: true,
+    installedAt: seededAt, staleAfterMinutes: 60, lastReadingAt: seededAt, lastValidReadingAt: seededAt, createdBy: seedAdminId, createdAt: seededAt, updatedAt: seededAt,
+  });
+  await upsertDemo("EnvironmentalReading", {
+    _id: "demo-reading-campus-aqi", stationId: environmentalStationId, stationName: "Demo Campus Air Station", monitoringType: "AIR", measurementType: "AQI", value: 137, unit: "index",
+    observedAt: seededAt, receivedAt: seededAt, sourceType: "MANUAL", sourceId: environmentalStationId, sourceName: "Simulated demonstration reading", eventId: "demo-aqi-reading-001",
+    qualityStatus: "VALID", qualityNote: "Simulated demo reading; not a live sensor observation.", method: "Illustrative sample value", createdBy: seedAdminId, createdAt: seededAt,
+  });
+  await upsertDemo("EnvironmentalThreshold", {
+    _id: "demo-threshold-aqi", stationId: environmentalStationId, measurementType: "AQI", comparison: "GT", value: 100, severity: "MEDIUM", active: true,
+    cooldownMinutes: 30, hysteresisPercent: 5, createdBy: seedAdminId, createdAt: seededAt, updatedAt: seededAt,
+  });
+  await upsertDemo("EnvironmentalAlert", {
+    _id: "demo-alert-aqi", openKey: `${environmentalStationId}:AQI`, stationId: environmentalStationId, stationName: "Demo Campus Air Station", monitoringType: "AIR", measurementType: "AQI", observedValue: 137,
+    unit: "index", thresholdValue: 100, thresholdMaxValue: null, comparison: "GT", severity: "MEDIUM", status: "ACTIVE", isPublic: true,
+    publicLocation: "Demo campus area", triggeredAt: seededAt, lastTriggeredAt: seededAt, createdAt: seededAt, updatedAt: seededAt,
+  });
+  await upsertDemo("EnvironmentalObservation", {
+    _id: "demo-observation-water", title: "Demo campus water observation", description: "DEMO OBSERVATION - A student reported a water-use observation for administrator review.",
+    observationType: "WATER", location: { area: "Demo campus", city: "Demo City" }, publicLocation: "", sdgNumbers: [6], evidenceUrls: [], submittedBy: demoStudentId,
+    status: "PENDING_REVIEW", isPublic: false, relatedProjectId: "smart-water-conservation-system", relatedChallengeId: null, communityReportId: null,
+    observedAt: seededAt, createdAt: seededAt, updatedAt: seededAt,
+  });
+  await upsertDemo("EnvironmentalObservation", {
+    _id: "demo-observation-green-cover", title: "Demo native green-cover observation", description: "DEMO OBSERVATION - An illustrative community observation shared for public UI review.",
+    observationType: "GREEN_COVER", location: { area: "Demo green space", city: "Demo City" }, publicLocation: "Demo green space", sdgNumbers: [15], evidenceUrls: [], submittedBy: demoPeerStudentId,
+    status: "VERIFIED", isPublic: true, publicSummary: "Simulated example of a native green-cover observation.", reviewComment: "Sample record for demonstration only.", reviewedBy: seedAdminId, reviewedAt: seededAt,
+    relatedProjectId: null, relatedChallengeId: null, communityReportId: null, observedAt: seededAt, createdAt: seededAt, updatedAt: seededAt,
+  });
+
+  const demoNotifications = [
+    { _id: "demo-notification-student-project", userId: demoStudentId, title: "Project proposal submitted", message: "Smart Water Conservation System is awaiting administrator review." },
+    { _id: "demo-notification-student-challenge", userId: demoStudentId, title: "Challenge submission awaiting review", message: "Your Every Drop Counts sample submission is pending administrator review." },
+    { _id: "demo-notification-admin-project", userId: seedAdminId, title: "Demo project proposal awaiting review", message: "Smart Water Conservation System is a simulated project proposal for the shared-data workflow." },
+  ];
+  for (const notification of demoNotifications) await upsertDemo("Notification", { ...notification, read: false, createdAt: seededAt });
+
   const ecoGuardHighlights = [
     { title: "Native tree care", description: "Demo learning track: understand native species, planting conditions and long-term aftercare.", href: "/ecoguard" },
     { title: "Water conservation", description: "Demo learning track: explore careful water use and responsible reporting.", href: "/ecoguard" },
@@ -295,7 +427,7 @@ async function main() {
     { _id: "demo-chat-sustainability", title: "Demo - Campus Sustainability Group", description: "A sample group for water, waste and climate learning.", category: "Environment" },
     { _id: "demo-chat-volunteers", title: "Demo - Community Volunteers", description: "A sample group for coordinating demo community activities.", category: "Volunteering" },
   ];
-  const chatMembers = [demoAdminId, demoStudentId, demoCommunityId];
+  const chatMembers = [seedAdminId, demoStudentId, demoPeerStudentId, demoCommunityId];
   for (const [groupIndex, group] of chatGroups.entries()) {
     await upsertDemo("Conversation", {
       ...group,
@@ -305,8 +437,8 @@ async function main() {
       visibility: "PUBLIC",
       joinPermission: "ADMIN_APPROVAL",
       messagePermission: "ALL_MEMBERS",
-      createdBy: demoAdminId,
-      groupAdminIds: [demoAdminId],
+      createdBy: seedAdminId,
+      groupAdminIds: [seedAdminId],
       memberIds: chatMembers,
       createdAt: seededAt,
       updatedAt: seededAt,
@@ -367,15 +499,15 @@ async function main() {
         published: homePageContent,
         draftUpdatedAt: seededAt,
         publishedAt: seededAt,
-        publishedBy: demoAdminId,
-        updatedBy: demoAdminId,
+      publishedBy: seedAdminId,
+        updatedBy: seedAdminId,
         isDemo: true,
       },
     },
     { upsert: true }
   );
 
-  console.log(`Seeded ${sdgs.length} SDGs, ${demoUsers.length} demo accounts, ${demoChallenges.length} challenges, ${demoProjects.length} projects, ${demoReports.length} community reports, ${activityTopics.length} community activities, ${ecoGuardHighlights.length} EcoGuard highlights and ${chatGroups.length} official demo chat groups.`);
+  console.log(`Seeded ${sdgs.length} SDGs, ${seedUsers.length} demo accounts, ${demoChallenges.length} challenges, ${demoProjects.length} projects, ${demoReports.length} community reports, ${activityTopics.length} community activities, ${ecoGuardHighlights.length} EcoGuard highlights and ${chatGroups.length} official demo chat groups.`);
 }
 
 main()

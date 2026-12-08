@@ -77,12 +77,12 @@ export async function verifyActivity(
 
       await awardPointsInTransaction({
         userId: String(current.userId), points, reason: `Verified activity: ${String(current.title ?? "Environmental action")}`,
-        sourceType: "ACTIVITY_VERIFIED", sourceId: String(current._id), session,
+        sourceType: "ACTIVITY_VERIFIED", sourceId: String(current._id), session, isDemo: current.isDemo === true,
       });
 
       if (current.challengeId) {
 				const challenge = await (await getCollection("Challenge")).findOne({ _id: current.challengeId }, { session });
-				const verifiedSubmissions = await activities.countDocuments({ userId: current.userId, challengeId: current.challengeId, status: "VERIFIED", isDemo: { $ne: true } }, { session });
+				const verifiedSubmissions = await activities.countDocuments({ userId: current.userId, challengeId: current.challengeId, status: "VERIFIED" }, { session });
 				const requiredSubmissions = Math.max(1, Number(challenge?.requiredSubmissions ?? 1));
 				const progress = Math.min(100, Math.round((verifiedSubmissions / requiredSubmissions) * 100));
 				const participations = await getCollection("ChallengeParticipation");
@@ -97,7 +97,7 @@ export async function verifyActivity(
 					await awardPointsInTransaction({
 						userId: String(current.userId), points: configuredChallengePoints !== null && Number.isFinite(configuredChallengePoints) && configuredChallengePoints >= 0 ? configuredChallengePoints : rules.challengeCompletion,
 						reason: `Completed challenge: ${String(challenge?.title ?? current.challengeId)}`,
-						sourceType: "CHALLENGE_COMPLETED", sourceId: String(current.challengeId), session,
+						sourceType: "CHALLENGE_COMPLETED", sourceId: String(current.challengeId), session, isDemo: current.isDemo === true || challenge?.isDemo === true,
 					});
 				}
 			}
@@ -114,6 +114,7 @@ export async function verifyActivity(
           title: `${activity.title} Impact Certificate`,
           issuedAt: now,
           status: "PENDING",
+          ...(current.isDemo === true ? { isDemo: true } : {}),
           createdAt: now,
         }, { session });
       }
@@ -125,6 +126,7 @@ export async function verifyActivity(
           title: "Activity verified",
           message: `${activity.title} was verified and ${points} impact points were added. A certificate request is awaiting administrator approval.`,
           read: false,
+          ...(current.isDemo === true ? { isDemo: true } : {}),
           createdAt: now,
         },
         { session }

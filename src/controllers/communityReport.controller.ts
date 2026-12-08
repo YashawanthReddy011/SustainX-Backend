@@ -200,7 +200,8 @@ export async function getCommunityReportStats(req: Request, res: Response) {
 	const reports = await getCollection("CommunityReport");
 	const admin = req.user?.role === "ADMIN";
 	const match: Record<string, unknown> = {
-		deletedAt: { $exists: false }, isDeleted: { $ne: true }, isDemo: { $ne: true },
+		deletedAt: { $exists: false }, isDeleted: { $ne: true },
+		...(process.env.NODE_ENV === "production" || !admin ? { isDemo: { $ne: true } } : {}),
 		...(admin ? {} : { status: { $in: publicReportStatuses }, $nor: [{ status: "RESOLVED", resolutionVerified: { $ne: true } }] }),
 	};
 	const [rows, total] = await Promise.all([
@@ -229,7 +230,7 @@ export async function getCommunityReportStats(req: Request, res: Response) {
 
 export async function getReport(req: Request, res: Response) {
 	const report = await (await getCollection("CommunityReport")).findOne({ _id: req.params.id, deletedAt: { $exists: false }, isDeleted: { $ne: true } });
-	if (!report || report.isDemo === true) return res.status(404).json({ error: "Community report not found." });
+	if (!report || (process.env.NODE_ENV === "production" && report.isDemo === true)) return res.status(404).json({ error: "Community report not found." });
 	if (canonicalStatus(report.status) === "REJECTED" && report.createdBy !== req.user?.id && req.user?.role !== "ADMIN") return res.status(404).json({ error: "Community report not found." });
 	const isAdmin = req.user?.role === "ADMIN";
 	const isOwner = report.createdBy === req.user?.id;
@@ -261,18 +262,19 @@ export async function createReport(req: Request, res: Response) {
 	if (duplicate) return res.status(409).json({ error: "A matching report was submitted recently." });
 	const latitude = req.body.latitude;
 	const longitude = req.body.longitude;
+	const reporter = await (await getCollection("User")).findOne({ _id: req.user!.id }, { projection: { isDemo: 1 } });
 	const report = {
 		_id: randomUUID(), title, description: String(req.body.description).trim(), category: categoryRecord.name, priority: req.body.priority ?? "MEDIUM", location,
 		...(Number.isFinite(latitude) ? { latitude } : {}), ...(Number.isFinite(longitude) ? { longitude } : {}),
 		...(Number.isFinite(latitude) && Number.isFinite(longitude) ? { geoPoint: { type: "Point", coordinates: [longitude, latitude] } } : {}),
 		...(imageUrls.length ? { imageUrls } : {}),
 		...(Array.isArray(req.body.sdgNumbers) ? { sdgNumbers: [...new Set(req.body.sdgNumbers)] } : {}),
-		status: "PENDING_REVIEW", createdAt: now, createdBy: req.user!.id, upvotes: [], comments: [],
+		status: "PENDING_REVIEW", createdAt: now, createdBy: req.user!.id, ...(reporter?.isDemo === true ? { isDemo: true } : {}), upvotes: [], comments: [],
 		statusHistory: [{ status: "PENDING_REVIEW", changedBy: req.user!.id, note: "Report submitted", createdAt: now }],
 	};
 	await reports.insertOne(report);
 	const admins = await (await getCollection("User")).find({ role: "ADMIN", status: "ACTIVE" }, { projection: { _id: 1 } }).toArray();
-	if (admins.length) await (await getCollection("Notification")).insertMany(admins.map((admin) => ({ _id: randomUUID(), userId: String(admin._id), title: "Community report submitted", message: `A new report, "${report.title}", is awaiting review.`, createdAt: now, read: false })));
+	if (admins.length) await (await getCollection("Notification")).insertMany(admins.map((admin) => ({ _id: randomUUID(), userId: String(admin._id), title: "Community report submitted", message: `A new report, "${report.title}", is awaiting review.`, createdAt: now, read: false, ...(report.isDemo === true ? { isDemo: true } : {}) })));
 	const io = req.app.get("io") as { to: (room: string) => { emit: (event: string, payload: unknown) => void } } | undefined;
 	if (io) io.to("role:ADMIN").emit("community:report-submitted", { reportId: report._id, status: report.status });
 	return res.status(201).json(serializeReport({ ...report, serializationScope: "MINE" }, req.user!.id));
@@ -306,14 +308,14 @@ export async function updateReportStatus(req: Request, res: Response) {
 				const reward = await awardPointsInTransaction({
 					userId: String(report.createdBy), points: rules.communityReportResolved,
 					reason: `Community report resolved: ${String(report.title ?? "Community report")}`,
-					sourceType: "COMMUNITY_REPORT_RESOLVED", sourceId: String(report._id), session,
+					sourceType: "COMMUNITY_REPORT_RESOLVED", sourceId: String(report._id), session, isDemo: report.isDemo === true,
 				});
 				pointsAwarded = reward.points;
 			}
 		});
 	} finally { await session.endSession(); }
 	if (!changed) return res.status(409).json({ error: "This report changed during review. Reload and try again." });
-	if (report.createdBy && statusChanged) await (await getCollection("Notification")).insertOne({ _id: randomUUID(), userId: report.createdBy, title: "Report " + status.toLowerCase().replaceAll("_", " "), message: note || ("Your report \"" + report.title + "\" status changed to " + status.toLowerCase().replaceAll("_", " ") + "."), createdAt: changedAt, read: false });
+	if (report.createdBy && statusChanged) await (await getCollection("Notification")).insertOne({ _id: randomUUID(), userId: report.createdBy, title: "Report " + status.toLowerCase().replaceAll("_", " "), message: note || ("Your report \"" + report.title + "\" status changed to " + status.toLowerCase().replaceAll("_", " ") + "."), createdAt: changedAt, read: false, ...(report.isDemo === true ? { isDemo: true } : {}) });
 	if (statusChanged) await recordAdminAction(req.user!.id, "REPORT_STATUS_CHANGED", "COMMUNITY_REPORT", String(req.params.id), report.title + ": " + canonicalStatus(report.status) + " → " + status + ".");
 	return res.json({ ...serializeReport((await reports.findOne({ _id: req.params.id }))!, req.user!.id), pointsAwarded });
 }
@@ -351,11 +353,11 @@ export async function updateReportLifecycle(req: Request, res: Response) {
 	const relatedProjectIds = req.body.relatedProjectIds === undefined ? undefined : [...new Set(req.body.relatedProjectIds as string[])];
 	const relatedChallengeIds = req.body.relatedChallengeIds === undefined ? undefined : [...new Set(req.body.relatedChallengeIds as string[])];
 	if (relatedProjectIds) {
-		const rows = relatedProjectIds.length ? await (await getCollection("Project")).find({ _id: { $in: relatedProjectIds }, status: { $in: ["PUBLISHED", "ACTIVE", "COMPLETED"] }, visibility: { $ne: "PRIVATE" }, isPublished: { $ne: false }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, isDemo: { $ne: true } }, { projection: { _id: 1 } }).toArray() : [];
+		const rows = relatedProjectIds.length ? await (await getCollection("Project")).find({ _id: { $in: relatedProjectIds }, status: { $in: ["PUBLISHED", "ACTIVE", "COMPLETED"] }, visibility: { $ne: "PRIVATE" }, isPublished: { $ne: false }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, ...(process.env.NODE_ENV === "production" ? { isDemo: { $ne: true } } : {}) }, { projection: { _id: 1 } }).toArray() : [];
 		if (rows.length !== relatedProjectIds.length) return res.status(400).json({ error: "Related projects must be published and public." });
 	}
 	if (relatedChallengeIds) {
-		const rows = relatedChallengeIds.length ? await (await getCollection("Challenge")).find({ _id: { $in: relatedChallengeIds }, status: { $in: ["ACTIVE", "PUBLISHED"] }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, isDemo: { $ne: true } }, { projection: { _id: 1 } }).toArray() : [];
+		const rows = relatedChallengeIds.length ? await (await getCollection("Challenge")).find({ _id: { $in: relatedChallengeIds }, status: { $in: ["ACTIVE", "PUBLISHED"] }, deletedAt: { $exists: false }, isDeleted: { $ne: true }, ...(process.env.NODE_ENV === "production" ? { isDemo: { $ne: true } } : {}) }, { projection: { _id: 1 } }).toArray() : [];
 		if (rows.length !== relatedChallengeIds.length) return res.status(400).json({ error: "Related challenges must be published." });
 	}
 	const moderator = await (await getCollection("User")).findOne({ _id: req.user!.id }, { projection: { name: 1 } });
@@ -386,13 +388,13 @@ export async function updateReportLifecycle(req: Request, res: Response) {
 			if (publicUpdate || publicUpdateVisible) await (await getCollection("ReportUpdate")).insertOne({ _id: randomUUID(), reportId: String(report._id), message: publicUpdate, status, isPublic: publicUpdateVisible, authorId: req.user!.id, authorName: moderator?.name ?? "Administrator", createdAt: now }, { session });
 			if (statusChanged && status === "RESOLVED" && report.createdBy) {
 				const rules = await getRewardRules(session);
-				const reward = await awardPointsInTransaction({ userId: String(report.createdBy), points: rules.communityReportResolved, reason: `Community report resolved: ${String(report.title ?? "Community report")}`, sourceType: "COMMUNITY_REPORT_RESOLVED", sourceId: String(report._id), session });
+				const reward = await awardPointsInTransaction({ userId: String(report.createdBy), points: rules.communityReportResolved, reason: `Community report resolved: ${String(report.title ?? "Community report")}`, sourceType: "COMMUNITY_REPORT_RESOLVED", sourceId: String(report._id), session, isDemo: report.isDemo === true });
 				pointsAwarded = reward.points;
 			}
 		});
 	} finally { await session.endSession(); }
 	if (!changed) return res.status(409).json({ error: "This report changed during review. Reload and try again." });
-	if (report.createdBy && (statusChanged || publicUpdate)) await (await getCollection("Notification")).insertOne({ _id: randomUUID(), userId: report.createdBy, title: "Community report update", message: publicUpdate || note || `Your report \"${report.title}\" status changed to ${status.toLowerCase().replaceAll("_", " ")}.`, createdAt: now, read: false });
+	if (report.createdBy && (statusChanged || publicUpdate)) await (await getCollection("Notification")).insertOne({ _id: randomUUID(), userId: report.createdBy, title: "Community report update", message: publicUpdate || note || `Your report \"${report.title}\" status changed to ${status.toLowerCase().replaceAll("_", " ")}.`, createdAt: now, read: false, ...(report.isDemo === true ? { isDemo: true } : {}) });
 	if (statusChanged || publicUpdate || req.body.assignedTeam !== undefined || req.body.assignedToName !== undefined || relatedProjectIds !== undefined || relatedChallengeIds !== undefined) await recordAdminAction(req.user!.id, "REPORT_STATUS_CHANGED", "COMMUNITY_REPORT", String(report._id), `${report.title}: ${previousStatus} -> ${status}.`);
 	const updated = (await reports.findOne({ _id: report._id }))!;
 	const updates = await reportUpdatesById([updated], "ADMIN");

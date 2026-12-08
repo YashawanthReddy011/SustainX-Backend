@@ -4,7 +4,7 @@ import { getCollection, toApiDocument } from "../config/db";
 export async function getMyProfile(req: Request, res: Response) {
 	const user = await (await getCollection("User")).findOne(
 		{ _id: req.user!.id },
-		{ projection: { name: 1, email: 1, role: 1, avatarUrl: 1, createdAt: 1, impactPoints: 1, studentProfile: 1 } },
+		{ projection: { name: 1, email: 1, role: 1, avatarUrl: 1, createdAt: 1, impactPoints: 1, isDemo: 1, studentProfile: 1 } },
 	);
 	return res.json(user ? toApiDocument(user) : null);
 }
@@ -18,7 +18,7 @@ export async function updateMyProfile(req: Request, res: Response) {
 	if (!result.matchedCount) return res.status(404).json({ error: "Your active account could not be found." });
 	const user = await users.findOne(
 		{ _id: req.user!.id },
-		{ projection: { name: 1, email: 1, role: 1, avatarUrl: 1, createdAt: 1, impactPoints: 1, studentProfile: 1 } },
+		{ projection: { name: 1, email: 1, role: 1, avatarUrl: 1, createdAt: 1, impactPoints: 1, isDemo: 1, studentProfile: 1 } },
 	);
 	return res.json(user ? toApiDocument(user) : null);
 }

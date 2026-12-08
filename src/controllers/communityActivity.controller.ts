@@ -54,8 +54,11 @@ export async function getCommunityActivityStats(req: Request, res: Response) {
 	const admin = req.user?.role === "ADMIN";
 	const activities = await getCollection("CommunityActivity");
 	const registrations = await getCollection<ActivityRegistrationDocument>("ActivityRegistration");
-	const activityFilter: Record<string, unknown> = { isDemo: { $ne: true } };
-	if (!admin) activityFilter.status = { $in: publicStatuses };
+	const activityFilter: Record<string, unknown> = {};
+	if (!admin) {
+		activityFilter.status = { $in: publicStatuses };
+		if (process.env.NODE_ENV === "production") activityFilter.isDemo = { $ne: true };
+	}
 	const [totalActivities, byStatus] = await Promise.all([
 		activities.countDocuments(activityFilter),
 		activities.aggregate([{ $match: activityFilter }, { $group: { _id: "$status", count: { $sum: 1 } } }]).toArray(),
@@ -102,13 +105,14 @@ export async function saveCommunityActivity(req: Request, res: Response) {
 	const projects = relatedProjectIds.length ? await (await getCollection("Project")).find({ _id: { $in: relatedProjectIds }, status: { $in: ["PUBLISHED", "ACTIVE", "COMPLETED"] }, visibility: { $ne: "PRIVATE" }, isPublished: { $ne: false } }, { projection: { _id: 1 } }).toArray() : [];
 	const challenges = relatedChallengeIds.length ? await (await getCollection("Challenge")).find({ _id: { $in: relatedChallengeIds }, status: { $in: ["ACTIVE", "PUBLISHED"] } }, { projection: { _id: 1 } }).toArray() : [];
 	if (projects.length !== relatedProjectIds.length || challenges.length !== relatedChallengeIds.length) return res.status(400).json({ error: "Related projects and challenges must be published records." });
+	const creator = await (await getCollection("User")).findOne({ _id: req.user!.id }, { projection: { isDemo: 1 } });
 	const row = {
 		_id: randomUUID(), title: String(req.body.title).trim(), description: String(req.body.description).trim(),
 		sdgNumbers: [...new Set(req.body.sdgNumbers ?? [])], relatedProjectIds, relatedChallengeIds, location: String(req.body.location).trim(), eventDate, registrationDeadline,
 		maxParticipants: req.body.maxParticipants ?? null, registeredCount: 0,
 		requiredMaterials: req.body.requiredMaterials ?? [], safetyInstructions: req.body.safetyInstructions ?? [],
 		coverImageUrl: req.body.coverImageUrl ?? "", organizerName: String(req.body.organizerName ?? "SustainX Community").trim(),
-		rewardPoints: req.body.rewardPoints ?? 15, status: req.body.status ?? "DRAFT", createdBy: req.user!.id, createdAt: now, updatedAt: now,
+		rewardPoints: req.body.rewardPoints ?? 15, status: req.body.status ?? "DRAFT", createdBy: req.user!.id, ...(creator?.isDemo === true ? { isDemo: true } : {}), createdAt: now, updatedAt: now,
 	};
 	await (await getCollection("CommunityActivity")).insertOne(row);
 	await recordAdminAction(req.user!.id, "COMMUNITY_ACTIVITY_CREATED", "COMMUNITY_ACTIVITY", String(row._id), `Created ${row.title}.`);
@@ -163,6 +167,7 @@ export async function registerForCommunityActivity(req: Request, res: Response) 
 	const client = await getMongoClient();
 	const session = client.startSession();
 	const registrationId = randomUUID();
+	const student = await (await getCollection("User")).findOne({ _id: req.user!.id }, { projection: { isDemo: 1 } });
 	let registration: ActivityRegistrationDocument | null = null;
 	try {
 		await session.withTransaction(async () => {
@@ -173,7 +178,7 @@ export async function registerForCommunityActivity(req: Request, res: Response) 
 				const reserved = await activities.updateOne({ _id: activity._id, status: { $in: ["PUBLISHED", "ONGOING"] } }, { $inc: { registeredCount: 1 }, $set: { updatedAt: now } }, { session });
 				if (!reserved.matchedCount) throw Object.assign(new Error("This activity is no longer accepting registrations."), { code: "NOT_ACCEPTING" });
 			}
-			registration = { _id: registrationId, activityId: String(activity._id), studentId: req.user!.id, status: "REGISTERED", registeredAt: now, createdAt: now, updatedAt: now };
+			registration = { _id: registrationId, activityId: String(activity._id), studentId: req.user!.id, status: "REGISTERED", ...(activity.isDemo === true || student?.isDemo === true ? { isDemo: true } : {}), registeredAt: now, createdAt: now, updatedAt: now };
 			await registrations.insertOne(registration, { session });
 		});
 	} catch (error) {
@@ -216,7 +221,7 @@ export async function submitCommunityActivityEvidence(req: Request, res: Respons
 		const ownedMedia = await (await getCollection("Media")).find({ userId: req.user!.id, url: { $in: evidenceUrls } }, { projection: { url: 1 } }).toArray();
 		if (ownedMedia.length !== evidenceUrls.length) return res.status(400).json({ error: "Evidence must be uploaded through the verified image upload flow." });
 	}
-	const evidence = { _id: randomUUID(), activityId: req.params.id, registrationId: String(registration._id), studentId: req.user!.id, description: String(req.body.description).trim(), evidenceUrls, status: "PENDING", createdAt: new Date(), updatedAt: new Date() };
+	const evidence = { _id: randomUUID(), activityId: req.params.id, registrationId: String(registration._id), studentId: req.user!.id, description: String(req.body.description).trim(), evidenceUrls, status: "PENDING", ...(registration.isDemo === true || activity.isDemo === true ? { isDemo: true } : {}), createdAt: new Date(), updatedAt: new Date() };
 	await (await getCollection("ActivityEvidence")).insertOne(evidence);
 	await (await getCollection("ActivityRegistration")).updateOne({ _id: registration._id }, { $set: { status: "EVIDENCE_SUBMITTED", updatedAt: new Date() } });
 	const admins = await (await getCollection("User")).find({ role: "ADMIN", status: "ACTIVE" }, { projection: { _id: 1 } }).toArray();
@@ -273,7 +278,7 @@ export async function reviewCommunityActivityEvidence(req: Request, res: Respons
 				if (registration.status === "VERIFIED") throw Object.assign(new Error("This volunteer participation has already been verified."), { code: "ALREADY_VERIFIED" });
 				await (await getCollection("ActivityRegistration")).updateOne({ _id: registration._id }, { $set: { status: "VERIFIED", verifiedAt: now, verifiedBy: req.user!.id, updatedAt: now } }, { session });
 				const points = Number(activity.rewardPoints ?? 15);
-				const reward = await awardPointsInTransaction({ userId: String(evidence.studentId), points, reason: `Verified community activity: ${activity.title}`, sourceType: "COMMUNITY_ACTIVITY_EVIDENCE_VERIFIED", sourceId: String(registration._id), session });
+				const reward = await awardPointsInTransaction({ userId: String(evidence.studentId), points, reason: `Verified community activity: ${activity.title}`, sourceType: "COMMUNITY_ACTIVITY_EVIDENCE_VERIFIED", sourceId: String(registration._id), session, isDemo: evidence.isDemo === true || activity.isDemo === true });
 				pointsAwarded = reward.awarded ? reward.points : 0;
 			}
 		});
@@ -283,7 +288,7 @@ export async function reviewCommunityActivityEvidence(req: Request, res: Respons
 		throw error;
 	} finally { await session.endSession(); }
 	const title = status === "VERIFIED" ? "Community activity evidence verified" : "Community activity evidence needs attention";
-	await (await getCollection("Notification")).insertOne({ _id: randomUUID(), userId: evidence.studentId, title, message: status === "VERIFIED" ? `Your volunteer work was verified and ${pointsAwarded} points were awarded.` : reviewComment, createdAt: now, read: false });
+	await (await getCollection("Notification")).insertOne({ _id: randomUUID(), userId: evidence.studentId, title, message: status === "VERIFIED" ? `Your volunteer work was verified and ${pointsAwarded} points were awarded.` : reviewComment, createdAt: now, read: false, ...(evidence.isDemo === true ? { isDemo: true } : {}) });
 	await recordAdminAction(req.user!.id, "COMMUNITY_ACTIVITY_EVIDENCE_REVIEWED", "ACTIVITY_EVIDENCE", String(evidence._id), `${status}: ${reviewComment}`);
 	const io = req.app.get("io") as { to: (room: string) => { emit: (event: string, payload: unknown) => void } } | undefined;
 	if (io) io.to(`user:${evidence.studentId}`).emit(status === "VERIFIED" ? "community:activity-verified" : "community:activity-updated", { activityId: evidence.activityId, registrationId: evidence.registrationId, evidenceId: String(evidence._id), status, pointsAwarded });

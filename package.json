@@ -6,7 +6,8 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "bootstrap:admin": "tsx src/scripts/bootstrap-admin.ts",
-    "seed": "tsx src/scripts/seed.ts",
+    "seed": "node --require ./scripts/tsx-userinfo-shim.cjs ./node_modules/tsx/dist/cli.mjs src/scripts/seed.ts",
+    "verify:local-demo": "node verify-local-demo-workflow.cjs",
     "seed:sdgs": "npm run build && node dist/scripts/seed-sdgs.js"
   },
   "dependencies": {

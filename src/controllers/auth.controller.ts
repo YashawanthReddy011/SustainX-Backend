@@ -46,7 +46,7 @@ export async function register(req: Request, res: Response) {
       ...(req.body.accountType === "STUDENT" && req.body.studentProfile ? { studentProfile: req.body.studentProfile } : {}),
     });
     const token = signToken({ id: String(user._id), version: Number(user.tokenVersion ?? 0) });
-    setSessionCookie(res, token);
+    setSessionCookie(req, res, token);
     return res.status(201).json({
       message: "Account created successfully.",
       user: {
@@ -109,7 +109,7 @@ export async function login(req: Request, res: Response) {
     );
   }
   const token = signToken({ id: String(user._id), version: Number(user.tokenVersion ?? 0) });
-  setSessionCookie(res, token);
+  setSessionCookie(req, res, token);
   return res.json({
     user: {
       id: String(user._id),
@@ -245,7 +245,7 @@ export async function logout(req: Request, res: Response) {
       // Clearing the browser cookie still succeeds if MongoDB is unavailable.
     }
   }
-  clearSessionCookie(res);
+  clearSessionCookie(req, res);
   return res.status(204).send();
 }
 

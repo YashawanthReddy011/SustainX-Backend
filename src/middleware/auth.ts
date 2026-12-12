@@ -1,7 +1,7 @@
 import { NextFunction, Request, Response } from "express";
 import { getCollection } from "../config/db";
 import { verifyToken } from "../utils/jwt";
-import { clearSessionCookie, readSessionCookie } from "../utils/sessionCookie";
+import { clearSessionCookie, getTabSessionId, readSessionCookie } from "../utils/sessionCookie";
 import type { Role } from "../types";
 
 declare global {
@@ -43,6 +43,13 @@ export function getRequestToken(req: Request) {
   return readSessionCookie(req);
 }
 
+export function requireTabSession(req: Request, res: Response, next: NextFunction) {
+  if (!getTabSessionId(req)) {
+    return res.status(400).json({ error: "A valid tab session identifier is required." });
+  }
+  return next();
+}
+
 export async function auth(req: Request, res: Response, next: NextFunction) {
   const token = getRequestToken(req);
   if (!token) {
@@ -51,7 +58,7 @@ export async function auth(req: Request, res: Response, next: NextFunction) {
 
   const resolved = await resolveTokenUser(token);
   if (!resolved) {
-    if (readSessionCookie(req)) clearSessionCookie(res);
+    if (readSessionCookie(req)) clearSessionCookie(req, res);
     return res.status(401).json({ error: "Invalid, expired, or revoked token" });
   }
   req.user = resolved.user;

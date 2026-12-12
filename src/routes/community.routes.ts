@@ -47,7 +47,7 @@ projects.get("/", optionalAuth, listProjects);
 projects.get("/:id/members", auth, getProjectMembers);
 projects.get("/:id", optionalAuth, getProject);
 projects.post("/", auth, validate(projectInput), createProject);
-projects.post("/:id/join", auth, joinProject);
+projects.post("/:id/join", auth, requireRole("STUDENT"), joinProject);
 projects.patch("/:id", auth, validate(projectUpdateInput), updateProject);
 projects.delete("/:id", auth, deleteProject);
 projects.post("/:id/invite", auth, validate(z.object({ email: z.string().trim().email().max(254) })), inviteProjectMember);

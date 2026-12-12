@@ -141,7 +141,7 @@ export async function listProjects(req: Request, res: Response) {
 
 	const clauses: Document[] = [hidden];
 	if (mine) {
-		const membershipIds = await (await getCollection("ProjectMembership")).distinct("projectId", { userId: req.user!.id, status: { $nin: ["REMOVED", "REJECTED"] } });
+		const membershipIds = await (await getCollection("ProjectMembership")).distinct("projectId", { userId: req.user!.id, status: { $ne: "REMOVED" } });
 		clauses.push({ $or: [{ ownerId: req.user!.id }, { _id: { $in: membershipIds } }, { memberIds: req.user!.id }] });
 	} else clauses.push(publicProjectClause() as Document);
 	if (process.env.NODE_ENV === "production") clauses.push({ isDemo: { $ne: true } });

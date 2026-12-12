@@ -32,7 +32,7 @@ import { errorHandler } from "./middleware/error";
 import { closeMongoDB, connectToMongoDB } from "./config/db";
 import { requestContext } from "./middleware/requestContext";
 import { logger } from "./utils/logger";
-import { readCookie, readSessionCookie, SESSION_COOKIE_NAME } from "./utils/sessionCookie";
+import { hasSessionCookie, readSessionCookieValue } from "./utils/sessionCookie";
 
 const app = express();
 app.set("trust proxy", env.trustProxyHops);
@@ -87,7 +87,7 @@ app.use((req, res, next) => {
   const trustedOrigin = origin === env.clientUrl || origin === env.adminUrl ||
     (env.nodeEnv === "development" && origin !== undefined && isDevelopmentLanOrigin(origin));
   if (origin && !trustedOrigin) return res.status(403).json({ error: "Request origin is not allowed." });
-  if (readSessionCookie(req) && !origin) return res.status(403).json({ error: "An origin header is required for session requests." });
+  if (hasSessionCookie(req.headers.cookie) && !origin) return res.status(403).json({ error: "An origin header is required for session requests." });
   return next();
 });
 
@@ -98,7 +98,10 @@ app.get("/api/health", (_req, res) => {
 
 app.use("/api", (req, res, next) => {
 	const canClearSession = req.method === "POST" && ["/auth/logout", "/v1/auth/logout"].includes(req.path);
-	if (!app.locals.databaseReady && !canClearSession) return res.status(503).json({ error: "The API database is not ready. Try again shortly." });
+	if (!app.locals.databaseReady && !canClearSession) {
+		res.setHeader("Retry-After", "2");
+		return res.status(503).json({ error: "The API database is not ready. Try again shortly." });
+	}
 	return next();
 });
 
@@ -131,7 +134,8 @@ async function start() {
       const origin = socket.handshake.headers.origin;
       if (!isAllowedOrigin(origin)) throw new Error("Disallowed chat socket origin");
       const authToken = socket.handshake.auth?.token;
-      const cookieToken = readCookie(socket.handshake.headers.cookie, SESSION_COOKIE_NAME);
+      const tabSessionId = socket.handshake.auth?.tabSessionId;
+      const cookieToken = readSessionCookieValue(socket.handshake.headers.cookie, tabSessionId);
       if (cookieToken && !origin) throw new Error("Missing chat socket origin");
       const token = typeof authToken === "string" && authToken
         ? authToken

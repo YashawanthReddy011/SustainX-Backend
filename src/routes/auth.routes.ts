@@ -11,7 +11,7 @@ import {
   resetPassword,
   verifyEmail,
 } from "../controllers/auth.controller";
-import { auth } from "../middleware/auth";
+import { auth, requireTabSession } from "../middleware/auth";
 import { authRateLimit } from "../middleware/authRateLimit";
 import { validate } from "../middleware/validate";
 
@@ -37,6 +37,7 @@ const returnPathSchema = z.string().max(2048).refine((value) => {
 
 router.post(
   "/register",
+  requireTabSession,
   authRateLimit(5, 15 * 60 * 1000),
   validate(z.object({
     name: z.string().trim().min(2).max(100),
@@ -53,6 +54,7 @@ router.post(
 );
 router.post(
   "/login",
+  requireTabSession,
   authRateLimit(5, 15 * 60 * 1000, emailRateLimitIdentity),
   validate(z.object({
     email: emailSchema,

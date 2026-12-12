@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
@@ -13,6 +14,7 @@ const demoPassword = process.env.DEMO_ACCOUNT_PASSWORD;
 let serverProcess;
 let mongoProcess;
 let mongo;
+const sessionByCookie = new Map();
 
 async function ensureLocalMongo() {
 	const uri = "mongodb://127.0.0.1:27017/?replicaSet=sustainxDemoRs";
@@ -97,12 +99,14 @@ function records(value) {
 	return [];
 }
 
-async function request(route, { method = "GET", cookie, body, expected = 200 } = {}) {
+async function request(route, { method = "GET", cookie, body, expected = 200, tabSessionId } = {}) {
+	const requestTabSessionId = tabSessionId ?? sessionByCookie.get(cookie);
 	const response = await fetch(`${baseUrl}${route}`, {
 		method,
 		headers: {
 			accept: "application/json",
 			origin: process.env.CLIENT_URL || "http://localhost:3000",
+			...(requestTabSessionId ? { "x-tab-session": requestTabSessionId } : {}),
 			...(body ? { "content-type": "application/json" } : {}),
 			...(cookie ? { cookie } : {}),
 		},
@@ -119,14 +123,16 @@ async function request(route, { method = "GET", cookie, body, expected = 200 } =
 }
 
 async function login(email, portal) {
+	const tabSessionId = randomUUID();
 	const body = { email, password: demoPassword, portal };
 	if (portal === "ADMIN") body.accessKey = process.env.ADMIN_ACCESS_KEY;
-	const result = await request("/api/auth/login", { method: "POST", body });
+	const result = await request("/api/auth/login", { method: "POST", body, tabSessionId });
 	const setCookies = result.headers.getSetCookie?.() ?? [result.headers.get("set-cookie") ?? ""];
 	const cookie = setCookies.map((item) => item.split(";")[0]).filter(Boolean).join("; ");
 	check(Boolean(cookie), `${portal} login did not set the session cookie`);
 	check(result.data?.user?.isDemo === true, `${portal} login was not a demo account`);
-	return { cookie, user: result.data.user };
+	sessionByCookie.set(cookie, tabSessionId);
+	return { cookie, tabSessionId, user: result.data.user };
 }
 
 async function createStudentProposalFromDemoSeed(db, student) {
@@ -339,6 +345,14 @@ async function main() {
 	const demoStudent = await login("student@sustainx.local", "STUDENT");
 	const demoPeer = await login("student.peer@sustainx.local", "STUDENT");
 	const demoAdmin = await login("admin@sustainx.local", "ADMIN");
+	const sharedBrowserCookies = `${demoStudent.cookie}; ${demoAdmin.cookie}`;
+	const studentTabProfile = await request("/api/auth/me", { cookie: sharedBrowserCookies, tabSessionId: demoStudent.tabSessionId });
+	const adminTabProfile = await request("/api/auth/me", { cookie: sharedBrowserCookies, tabSessionId: demoAdmin.tabSessionId });
+	check(studentTabProfile.data?.id === demoStudent.user.id && adminTabProfile.data?.id === demoAdmin.user.id, "Tabs with the same cookie jar did not retain their independent Student and Admin accounts.");
+	await request("/api/auth/me", { cookie: sharedBrowserCookies, tabSessionId: demoAdmin.tabSessionId, expected: 200 });
+	await request("/api/auth/me", { cookie: demoStudent.cookie, tabSessionId: demoAdmin.tabSessionId, expected: 401 });
+	await request(`/api/projects/${encodeURIComponent(projectId)}/join`, { method: "POST", cookie: demoAdmin.cookie, expected: 403 });
+	console.log("PASS tab session isolation: Student and Admin cookies in one browser jar resolve only for their matching tab identifiers.");
 	const profile = await request("/api/v1/users/me", { cookie: demoStudent.cookie });
 	check(recordId(profile.data) === demoStudent.user.id && profile.data.isDemo === true && profile.data.studentProfile?.studentId === "DEMO-STU-001", "Student profile API did not return the student's own demo record.");
 	const studentDashboard = await request("/api/v1/dashboard/student", { cookie: demoStudent.cookie });
@@ -370,6 +384,19 @@ async function main() {
 	const studentWorkspace = await request(`/api/projects/${encodeURIComponent(projectId)}`, { cookie: demoStudent.cookie });
 	check(recordId(studentWorkspace.data) === projectId && studentWorkspace.data.canParticipate === true, "Student project workspace did not open after Admin approval.");
 	console.log("PASS approval/workspace: Admin approved the student-created proposal; Student opened the same active project workspace.");
+	const membershipRequest = await request(`/api/projects/${encodeURIComponent(projectId)}/join`, { method: "POST", cookie: demoPeer.cookie, expected: 201 });
+	check(membershipRequest.data.status === "PENDING", "Project membership was not left pending for owner/admin review.");
+	const peerProjectsAfterRequest = records((await request(`/api/projects?mine=1&status=ALL&search=Smart%20Water%20Conservation%20System`, { cookie: demoPeer.cookie })).data);
+	check(peerProjectsAfterRequest.some((item) => recordId(item) === projectId && item.membershipStatus === "PENDING" && item.joined === false), "Student My Projects did not show the pending membership request separately from an approved membership.");
+	await request(`/api/admin/projects/${encodeURIComponent(projectId)}/memberships/${encodeURIComponent(demoPeer.user.id)}`, { method: "PATCH", cookie: demoAdmin.cookie, body: { status: "REJECTED" } });
+	const peerProjectsAfterRejection = records((await request(`/api/projects?mine=1&status=ALL&search=Smart%20Water%20Conservation%20System`, { cookie: demoPeer.cookie })).data);
+	check(peerProjectsAfterRejection.some((item) => recordId(item) === projectId && item.membershipStatus === "REJECTED" && item.joined === false), "Student My Projects did not retain a rejected membership for status display.");
+	const renewedRequest = await request(`/api/projects/${encodeURIComponent(projectId)}/join`, { method: "POST", cookie: demoPeer.cookie, expected: 201 });
+	check(renewedRequest.data.status === "PENDING", "A student could not submit a new request after rejection.");
+	await request(`/api/admin/projects/${encodeURIComponent(projectId)}/memberships/${encodeURIComponent(demoPeer.user.id)}`, { method: "PATCH", cookie: demoAdmin.cookie, body: { status: "APPROVED" } });
+	const peerProjectsAfterApproval = records((await request(`/api/projects?mine=1&status=ALL&search=Smart%20Water%20Conservation%20System`, { cookie: demoPeer.cookie })).data);
+	check(peerProjectsAfterApproval.some((item) => recordId(item) === projectId && item.membershipStatus === "APPROVED" && item.joined === true), "Student My Projects did not show the approved workspace membership.");
+	console.log("PASS project membership workflow: request stayed pending, rejection stayed visible, a new request was allowed, and approval unlocked membership.");
 
 	const createdMilestone = await request(`/api/projects/${encodeURIComponent(projectId)}/milestones`, {
 		method: "POST", cookie: demoStudent.cookie, expected: 201,
